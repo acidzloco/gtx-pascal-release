@@ -10,6 +10,8 @@ on a known class of draw (see [Known issues](#known-issues)).
 This repository contains **no game data**. You need your own copy of the game and a working
 LARP v1.2.3 install.
 
+语言 / Language: [中文说明](README.zh-CN.md)
+
 ## How it works
 
 The proxy sits between the game and the real `d3d12.dll` and translates every mesh-shader draw
