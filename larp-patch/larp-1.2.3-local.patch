@@ -1,0 +1,524 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 0c6caf4..09bacf3 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -6666,6 +6666,7 @@ impl State {
+         (kind, stride, max): (u32, u32, u32),
+         arguments: u64,
+         count: Option<u64>,
++        record: Option<[u32; 3]>,
+     ) -> bool {
+         // Skip before the argument clamp can mutate the indirect buffer.
+         if crate::pipeline::is_skipped(self.pipeline as This) {
+@@ -6680,6 +6681,19 @@ impl State {
+         const INDEXED: u32 = 1;
+         const DISPATCH: u32 = 2;
+         const MESH: u32 = 10;
++        static SKIP_ZERO_MESH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        static ZERO_MESH_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++        if *SKIP_ZERO_MESH.get_or_init(|| std::env::var_os("LARP_TEST_SKIP_ZERO_MESH").is_some())
++            && kind == MESH
++            && record.is_some_and(|groups| groups.contains(&0))
++        {
++            let n = ZERO_MESH_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
++            if n == 1 || n % 1000 == 0 {
++                tracing::warn!(n, list = %format_args!("{:#x}", list.list.as_raw() as usize), ?record,
++                    "test-only skipped zero-group mesh ExecuteIndirect");
++            }
++            return true;
++        }
+         // (done: nothing of it exists)
+         if kind != DISPATCH && self.masked_out() {
+             return true;
+@@ -6841,6 +6855,17 @@ impl State {
+         );
+         #[cfg(feature = "diagnostics")]
+         let cells = if kind == DISPATCH { None } else { self.cells_before(list) };
++        // The breadcrumb a removal reports names only the op
++        // (`EXECUTEINDIRECT`): keep the call itself for that report
++        // (`crate::indirect::recent`).
++        crate::indirect::sent(
++            list.list.as_raw() as usize,
++            kind,
++            max,
++            stride,
++            arguments,
++            record,
++        );
+         #[cfg(feature = "diagnostics")]
+         let recorded = self.record_before(list, kind == DISPATCH, || {
+             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
+diff --git a/crates/larp-gpu/src/fence.rs b/crates/larp-gpu/src/fence.rs
+index 37486d0..e0b04f4 100644
+--- a/crates/larp-gpu/src/fence.rs
++++ b/crates/larp-gpu/src/fence.rs
+@@ -70,6 +70,33 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
+ extern "system" fn release(this: This) -> u32 {
+     object::release_boxed::<Fence>(this)
+ }
++
++/// An owned COM reference to a [`Fence`], keeping it alive while a queue holds
++/// a wait or signal (or a deferred late signal) against it even if the title
++/// releases its own reference first.
++pub(crate) struct FenceRef(usize);
++
++impl FenceRef {
++    /// Retains an additional COM reference to `this` (a live [`Fence`]).
++    pub(crate) fn retain(this: This) -> Self {
++        object::add_ref(this);
++        Self(this as usize)
++    }
++
++    pub(crate) fn as_this(&self) -> This {
++        self.0 as This
++    }
++
++    pub(crate) fn addr(&self) -> usize {
++        self.0
++    }
++}
++
++impl Drop for FenceRef {
++    fn drop(&mut self) {
++        release(self.as_this());
++    }
++}
+ /// The title's call: the value.
+ extern "system" fn completed(this: This) -> u64 {
+     let _zone = larp_tracy::zone_fine!("fence: completed value");
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 745056c..a7fa185 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -4921,8 +4921,8 @@ enum Late {
+     /// bytes, and the value of the flight's host queue fence from which the
+     /// card has run everything before the write ([`Sent`]'s `writes`).
+     Write(usize, crate::queue::Written, usize, u64),
+-    /// A fence (its address) signalled behind the flights before it.
+-    Signal(usize, u64),
++    /// A fence signalled behind the flights before it.
++    Signal(crate::fence::FenceRef, u64),
+ }
+ 
+ struct Line {
+@@ -4961,16 +4961,35 @@ struct Line {
+ // into; touched under the lock.
+ unsafe impl Send for Line {}
+ 
+-static LINE: Mutex<Line> = Mutex::new(Line {
+-    line: Vec::new(),
+-    written: Vec::new(),
+-    by_copy: Vec::new(),
+-    lists: 0,
+-    settling: false,
+-    poke: false,
+-    landed: Vec::new(),
+-    in_hand: Vec::new(),
+-});
++impl Line {
++    const fn new() -> Self {
++        Self {
++            line: Vec::new(),
++            written: Vec::new(),
++            by_copy: Vec::new(),
++            lists: 0,
++            settling: false,
++            poke: false,
++            landed: Vec::new(),
++            in_hand: Vec::new(),
++        }
++    }
++
++    fn push_signal(&mut self, fence: crate::object::This, value: u64) -> bool {
++        if self.line.is_empty() && !self.settling {
++            return false;
++        }
++        self.line
++            .push(Late::Signal(crate::fence::FenceRef::retain(fence), value));
++        true
++    }
++}
++
++fn settle_late_signal(fence: crate::fence::FenceRef, value: u64) {
++    crate::fence::set(fence.as_this(), value);
++}
++
++static LINE: Mutex<Line> = Mutex::new(Line::new());
+ /// Told when a flight joins [`LINE`] or it is poked.
+ static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
+ 
+@@ -5978,15 +5997,14 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
+ /// A fence signal on a queue ([`late`]): goes behind the flights in the
+ /// air, if there are any, and is set when they are settled. Whether it
+ /// did; if not the caller sets the fence now.
+-pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
++pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
+     if !late() {
+         return false;
+     }
+     let mut line = line();
+-    if line.line.is_empty() && !line.settling {
++    if !line.push_signal(fence, value) {
+         return false;
+     }
+-    line.line.push(Late::Signal(fence, value));
+     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
+     drop(line);
+     // A signal alone (behind a settle under way) has no flight to wake
+@@ -7328,6 +7346,7 @@ impl Host {
+             Some(list) => list,
+             None => self.closed_list(crate::allocators::COPY)?,
+         };
++        name_raw(&list, "layer: a copy list");
+         match crate::submitzones::host(|| crate::allocators::open(crate::allocators::COPY, &list)) {
+             Ok(lease) => Some((lease, list)),
+             Err(e) => {
+@@ -8984,11 +9003,12 @@ impl Host {
+                     say_flights(&flights, "landing at the removal", 3, true);
+                     let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
+                     fail(format_args!(
+-                        "host GPU device removed after {} submissions sent ahead of {} lists{}{}",
++                        "host GPU device removed after {} submissions sent ahead of {} lists{}{}{}",
+                         flights.len(),
+                         runs.len(),
+                         self.removal_data(&runs),
+-                        last_notes(&runs)
++                        last_notes(&runs),
++                        crate::indirect::recent()
+                     ));
+                 }
+                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
+@@ -9038,7 +9058,7 @@ impl Host {
+                     landed.push((flight.lists, flight.order));
+                 }
+                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
+-                Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
++                Late::Signal(fence, value) => settle_late_signal(fence, value),
+             }
+         }
+         if last > 0 {
+@@ -12876,7 +12896,17 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
+             // Prefer a recorded title note/marker; otherwise use the layer creation name, if any.
+             // `notes` counts noted commands, not all GPU ops.
+             let identity = notes.first().map_or_else(
+-                || list.name.map_or("name absent".to_owned(), |name| format!("name {name:?}")),
++                || {
++                    list.name.map_or_else(
++                        || {
++                            // A raw list of the layer's is no `HostList` and carries no `name`;
++                            // its purpose is kept by pointer in `RAW_LIST_NAMES`.
++                            raw_name(list.list.as_raw() as usize)
++                                .map_or("name absent".to_owned(), |what| format!("name {what:?}"))
++                        },
++                        |name| format!("name {name:?}"),
++                    )
++                },
+                 |(first, _)| format!("first marker/note {first:?}"),
+             );
+             let count = format!("{} commands noted, ", notes.len());
+diff --git a/crates/larp-gpu/src/indirect.rs b/crates/larp-gpu/src/indirect.rs
+index 0dae8ed..3b97347 100644
+--- a/crates/larp-gpu/src/indirect.rs
++++ b/crates/larp-gpu/src/indirect.rs
+@@ -740,3 +740,73 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes:
+         }
+     }
+ }
++
++use std::collections::VecDeque;
++use std::sync::Mutex;
++
++/// The last indirect executions handed to the card, for a removal's report:
++/// the breadcrumb names only the op (`EXECUTEINDIRECT`) and the list's index,
++/// never the arguments or which list sent them.
++static RECENT: Mutex<VecDeque<Sent>> = Mutex::new(VecDeque::new());
++
++/// Room for a few frames' worth of executions.
++const RECENT_MAX: usize = 256;
++
++struct Sent {
++    at: std::time::Instant,
++    list: usize,
++    kind: u32,
++    max: u32,
++    stride: u32,
++    args: u64,
++    record: Option<[u32; 3]>,
++}
++
++/// Records an indirect execution that reached the list ([`recent`]).
++pub(crate) fn sent(
++    list: usize,
++    kind: u32,
++    max: u32,
++    stride: u32,
++    args: u64,
++    record: Option<[u32; 3]>,
++) {
++    let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
++    if recent.len() == RECENT_MAX {
++        recent.pop_front();
++    }
++    recent.push_back(Sent {
++        at: std::time::Instant::now(),
++        list,
++        kind,
++        max,
++        stride,
++        args,
++        record,
++    });
++}
++
++/// The last indirect executions, newest last, each as a line: empty when
++/// none ran.
++pub(crate) fn recent() -> String {
++    let recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
++    if recent.is_empty() {
++        return String::new();
++    }
++    let last = recent.back().map_or_else(std::time::Instant::now, |s| s.at);
++    let mut out = format!("; the last {} indirect executions (ms before the removal):", recent.len());
++    for (i, sent) in recent.iter().enumerate() {
++        out.push_str(&format!(
++            " [{}] -{}ms list={:#x} kind={} max={} stride={} args={:#x} rec={:?}",
++            i,
++            last.saturating_duration_since(sent.at).as_millis(),
++            sent.list,
++            sent.kind,
++            sent.max,
++            sent.stride,
++            sent.args,
++            sent.record.map(|r| [r[0], r[1], r[2]])
++        ));
++    }
++    out
++}
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 0cdc75b..6bed814 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -314,7 +314,8 @@ fn fresh_list() -> Option<crate::host::HostList> {
+             list.open();
+             Some(list)
+         }
+-        None => crate::host::host().and_then(|h| h.new_list().ok()),
++        None => crate::host::host()
++            .and_then(|h| h.new_layer_list("layer: continuation after a title wait").ok()),
+     }
+ }
+ 
+@@ -2377,6 +2378,17 @@ extern "system" fn execute_indirect(
+         return;
+     };
+     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
++    // The record the GPU will read: the clamp bounds it, but a removal's report
++    // needs the values to say which one was wrong (`crate::indirect::recent`).
++    let record = crate::resource::buffer_bytes(arguments).and_then(|(p, size)| {
++        let at = offset as usize;
++        if at.checked_add(12)? <= size as usize {
++            // SAFETY: inside the buffer that `buffer_bytes` describes.
++            Some(unsafe { std::ptr::read_unaligned(p.add(at).cast::<[u32; 3]>()) })
++        } else {
++            None
++        }
++    });
+     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+     let mut ran = false;
+     if let ([[kind, ..]], Some(address)) = (args, address)
+@@ -2386,7 +2398,7 @@ extern "system" fn execute_indirect(
+         const DISPATCH_SINGLE: u32 = 105;
+         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+         with_state(this, |list, s| {
+-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
++            ran = s.execute_indirect(list, (kind, stride, max), address, counter, record);
+             if kind != DISPATCH {
+                 s.queried(list, ran);
+             }
+diff --git a/crates/larp-gpu/src/queue.rs b/crates/larp-gpu/src/queue.rs
+index 5f65ad9..cd01cf2 100644
+--- a/crates/larp-gpu/src/queue.rs
++++ b/crates/larp-gpu/src/queue.rs
+@@ -42,8 +42,8 @@ const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
+ 
+ /// One thing a waiting queue holds back.
+ enum Held {
+-    /// The queue waits for the fence (its address) to reach the value.
+-    Wait(usize, u64),
++    /// The queue waits for the fence to reach the value.
++    Wait(crate::fence::FenceRef, u64),
+     /// A list of the next submission waits for a memory value.
+     Value(crate::list::ValueWait),
+     /// A submission: the lists' host sides, taken from the title's lists
+@@ -53,7 +53,7 @@ enum Held {
+     /// it ([`value_met`]; 0: none).
+     Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2]),
+     /// A signal of the queue's, due after what it holds before it.
+-    Signal(usize, u64),
++    Signal(crate::fence::FenceRef, u64),
+ }
+ 
+ /// The queues that hold something (their addresses). A queue is taken off
+@@ -339,8 +339,8 @@ fn drain_held(all: bool) {
+             loop {
+                 let met = match held.first() {
+                     None => break,
+-                    Some(&Held::Wait(fence, value))
+-                        if !all && crate::fence::value(fence as This) < value =>
++                    Some(Held::Wait(fence, value))
++                        if !all && crate::fence::value(fence.as_this()) < *value =>
+                     {
+                         break;
+                     }
+@@ -444,8 +444,8 @@ fn drain_held(all: bool) {
+                     // Behind what was sent to the card and not waited
+                     // for, if anything was.
+                     Held::Signal(fence, value) => {
+-                        if !crate::host::late_signal(fence, value) {
+-                            crate::fence::set(fence as This, value);
++                        if !crate::host::late_signal(fence.as_this(), value) {
++                            crate::fence::set(fence.as_this(), value);
+                         }
+                     }
+                 }
+@@ -542,20 +542,28 @@ pub(crate) fn held_report() -> Vec<String> {
+         };
+         let stands = match held.first() {
+             None => "nothing".to_string(),
+-            Some(&Held::Wait(fence, value)) => {
+-                format!("a wait for the fence {fence:#x} to reach {value} (now {})", crate::fence::value(fence as This))
++            Some(Held::Wait(fence, value)) => {
++                format!(
++                    "a wait for the fence {:#x} to reach {value} (now {})",
++                    fence.addr(),
++                    crate::fence::value(fence.as_this())
++                )
+             }
+             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
+             Some(Held::Run(_, order, _)) => format!("a submission of {} lists", order.len()),
+-            Some(&Held::Signal(fence, value)) => format!("a signal of the fence {fence:#x} to {value}"),
++            Some(Held::Signal(fence, value)) => {
++                format!("a signal of the fence {:#x} to {value}", fence.addr())
++            }
+         };
+         let count = |f: fn(&Held) -> bool| held.iter().filter(|h| f(h)).count();
+         let signals: Vec<String> = held
+             .iter()
+             .filter_map(|h| match h {
+-                &Held::Signal(fence, value) => {
+-                    Some(format!("{fence:#x} to {value} (now {})", crate::fence::value(fence as This)))
+-                }
++                Held::Signal(fence, value) => Some(format!(
++                    "{:#x} to {value} (now {})",
++                    fence.addr(),
++                    crate::fence::value(fence.as_this())
++                )),
+                 _ => None,
+             })
+             .take(4)
+@@ -787,12 +795,12 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
+     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
+     crate::framewaits::signalled(fence as usize, value);
+     // A queue that waits signals after what it holds.
+-    if hold(this, || Held::Signal(fence as usize, value)) {
++    if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
+         return S_OK;
+     }
+     // Behind the submissions sent to the card and not waited for: the
+     // fence is set when they are settled.
+-    if crate::host::late_signal(fence as usize, value) {
++    if crate::host::late_signal(fence, value) {
+         return S_OK;
+     }
+     let _ = this;
+@@ -826,7 +834,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
+             let mut held = lock(&queue(this).held);
+             let behind = !held.is_empty() || now < value;
+             if behind {
+-                held.push(Held::Wait(fence as usize, value));
++                held.push(Held::Wait(crate::fence::FenceRef::retain(fence), value));
+             }
+             behind
+         };
+@@ -1295,4 +1303,81 @@ mod tests {
+         assert_eq!(newer[0xc0 / 8], resume as *const ());
+         assert_eq!(resume(std::ptr::null_mut()), S_OK);
+     }
++
++    /// A wait or a signal a queue holds keeps its fence alive across the
++    /// title's own release, and drops that reference when it is drained
++    /// (backport of upstream `Held`/`FenceRef`, PR #3033).
++    #[test]
++    fn queued_wait_and_signal_retain_fence_until_drained_or_queue_released() {
++        let make_fence = |initial: u64| -> This {
++            let mut out: This = std::ptr::null();
++            assert_eq!(
++                crate::fence::create(
++                    std::ptr::null(),
++                    initial,
++                    0,
++                    &crate::fence::FENCE_IIDS[0],
++                    &mut out,
++                ),
++                S_OK
++            );
++            out
++        };
++        let make_queue = || -> This {
++            let desc = QueueDesc {
++                kind: 0,
++                priority: 0,
++                flags: 0,
++                nodes: 0,
++            };
++            let mut q: This = std::ptr::null();
++            assert_eq!(
++                create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q),
++                S_OK
++            );
++            q
++        };
++        let release_com = |obj: This| -> u32 {
++            // SAFETY: a live object; Release is slot 2 of its table.
++            let rel: extern "system" fn(This) -> u32 =
++                unsafe { std::mem::transmute(*(*obj).table().add(2)) };
++            rel(obj)
++        };
++        let refs = |obj: This| -> u32 {
++            object::add_ref(obj);
++            release_com(obj)
++        };
++
++        let (q, gate, signalled) = (make_queue(), make_fence(0), make_fence(0));
++        assert_eq!(refs(gate), 1);
++        assert_eq!(wait(q, gate, 1), S_OK);
++        assert_eq!(refs(gate), 2, "a held wait must retain its fence");
++        assert_eq!(signal(q, signalled, 3), S_OK);
++        assert_eq!(refs(signalled), 2, "a held signal must retain its fence");
++
++        // The title lets go while the wait is still queued: the fence
++        // survives until the wait is drained.
++        assert_eq!(release_com(gate), 1);
++        assert_eq!(crate::fence::value(gate), 0);
++
++        crate::fence::set(gate, 1);
++        {
++            let _guard = releasing(Releaser::Fence);
++            drain_held(false);
++        }
++        assert_eq!(crate::fence::value(signalled), 3);
++        assert_eq!(refs(signalled), 1, "a drained signal drops its fence");
++        assert!(lock(&queue(q).held).is_empty());
++        assert_eq!(release_com(signalled), 0);
++        assert_eq!(release_com(q), 0);
++
++        // Releasing a queue that still holds a pending wait drops its
++        // fence reference too.
++        let (q, gate) = (make_queue(), make_fence(0));
++        assert_eq!(wait(q, gate, 1), S_OK);
++        assert_eq!(refs(gate), 2);
++        assert_eq!(release_com(q), 0);
++        assert_eq!(refs(gate), 1, "releasing the queue drops held fences");
++        assert_eq!(release_com(gate), 0);
++    }
+ }

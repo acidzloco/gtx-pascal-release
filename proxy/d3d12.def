@@ -1,0 +1,21 @@
+LIBRARY d3d12
+EXPORTS
+    Stub0                                           @99 NONAME
+    SetAppCompatStringPointer=Stub1                 @100
+    D3D12CreateDevice=Proxy_D3D12CreateDevice       @101
+    D3D12GetDebugInterface=Stub2                    @102
+    D3D12CoreCreateLayeredDevice=Stub3              @103
+    D3D12CoreGetLayeredDeviceSize=Stub4             @104
+    D3D12CoreRegisterLayers=Stub5                   @105
+    D3D12CreateRootSignatureDeserializer=Stub6      @106
+    D3D12CreateVersionedRootSignatureDeserializer=Stub7 @107
+    D3D12DeviceRemovedExtendedData=X_DRED           @108 DATA
+    D3D12EnableExperimentalFeatures=Stub9           @109
+    D3D12GetInterface=Stub10                        @110
+    D3D12PIXEventsReplaceBlock=Stub11               @111
+    D3D12PIXGetThreadInfo=Stub12                    @112
+    D3D12PIXNotifyWakeFromFenceSignal=Stub13        @113
+    D3D12PIXReportCounter=Stub14                    @114
+    D3D12SerializeRootSignature=Stub15              @115
+    D3D12SerializeVersionedRootSignature=Stub16     @116
+    GetBehaviorValue=Stub17                         @117

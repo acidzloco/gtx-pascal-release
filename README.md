@@ -1,0 +1,105 @@
+# Pascal mesh-shader emulation for LARP (GTX 10-series)
+
+A drop-in `d3d12.dll` that lets a Pascal GPU (GTX 1060 / 1070 / 1080 / 1080 Ti — no mesh
+shaders, DXR tier 1.0) run a current console title that draws all of its geometry with mesh
+shaders, through [LARP](https://github.com/larpcity/larp) on Windows.
+
+Built and measured on a GTX 1080 Ti. **Status: experimental.** The game runs; it still crashes
+on a known class of draw (see [Known issues](#known-issues)).
+
+This repository contains **no game data**. You need your own copy of the game and a working
+LARP v1.2.3 install.
+
+## How it works
+
+The proxy sits between the game and the real `d3d12.dll` and translates every mesh-shader draw
+into compute + vertex shader work a Pascal card can run, then patches the one thing Pascal cannot
+do without geometry hardware:
+
+1. **Barycentrics via geometry stage.** LARP rewrites `SV_Barycentrics` to a `LARPBARY` input on
+   GPUs without barycentrics and adds a geometry shader for *vertex-shader* pipelines. Emulated
+   *mesh* pipelines had no GS, so `LARPBARY` stayed 0 and pixel shaders using
+   `dx.op.attributeAtVertex` faulted at address 0 (`Error_DMA_PageFault`). The proxy now builds
+   that GS with LARP's own emitter (`larp_shader::emit::barycentrics_emulation_gs`, via
+   `tools/larp-bary-gs`) and caches it per VS/PS pair. A pair whose GS cannot be built is not
+   drawn — a missing draw beats a device removal.
+2. **Batching.** Per-draw compute→graphics transitions cost more than the work itself. Held draws
+   get their own scratch base (collision-checked) and one barrier per flush instead of one per
+   draw: 19.8 draws per flush measured.
+3. **Root signature hygiene.** Setting the root signature that is already set keeps its
+   arguments; a fresh one wipes them. Without this the batched draws read stale arguments and
+   textures break.
+
+## Requirements
+
+| | |
+|---|---|
+| GPU | GTX 1060 6 GB or better (Pascal). 3-4 GB cards: expect crashes/out-of-memory |
+| Driver | tested on 581.57 — report your version |
+| Host | LARP v1.2.3 (full Windows release), `configure.cmd` done, your own game copy |
+| OS | Windows 10/11 x64 |
+
+## Install
+
+Short version: back up `Larp\bin\larp.exe` and `Larp\bin\d3d12.dll`, copy this package's `Larp\`
+over your install, set the shader heap once as Administrator:
+
+```
+.\larp.exe nv-profile --mb 2048
+```
+
+then run `powershell -NoProfile -ExecutionPolicy Bypass -File .\run-gtx.ps1` from `Larp\bin`.
+
+Full instructions (in Malay) are in [`docs/SOP-BM.md`](docs/SOP-BM.md); troubleshooting in
+[`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md).
+
+## Measured performance (GTX 1080 Ti, i7-9700K, 32 GB)
+
+| configuration | fps |
+|---|---|
+| LARP alone, mesh shaders unemulated | does not draw |
+| proxy, no batching | 9.2 |
+| proxy + batching v1 | 5.3 (broken textures) |
+| proxy + batching v2 | 15.4-16.5 |
+| proxy + batching v2 + RS fix (shipped) | 14.9 median, 24.6 in a car |
+
+Emulation is ~48 % of GPU time; the run is CPU-bound. Expect roughly: 1080 Ti 14-15, 1080 ~12,
+1070 8-10, 1060 5-7.
+
+## Known issues
+
+- **Crash on the first draw of some mesh+bary-GS pairs** (`Error_DMA_PageFault`, address 0,
+  fragment shader, device removed), typically 2-16 minutes in. Every root argument is present at
+  the fault; suspect the `t252` offset coming from `UserData` constant buffer 0 on first use.
+  Not fixed. If you hit it, send the log folder — it moves the diagnosis.
+- First launch is slow: LARP translates ~90 000 pipelines and the proxy converts mesh shaders on
+  demand. 15-30 minutes of pinned CPU on a modern 8-core is normal. Do not kill it.
+- Skinning/mesh quality is emulated, not native: 48 of 8 058 VS/PS register pairs have no remap.
+
+## Not included (deliberately)
+
+Game files, dump instructions, translated shader caches (`meshemu/cache`, any `.dxil` produced
+from the game), and LARP binaries. Those are the game's data, not ours. Do not send them to this
+repository either.
+
+## Building
+
+- `proxy/` — the `d3d12.dll`: adjust the `vcvars64.bat` path in `build.cmd` for your MSVC, then
+  run it. `clampargs.h` and `nullvs.h` are pre-generated from the `.hlsl` sources.
+- `tools/larp-bary-gs/` — the GS builder. It links against `larp_shader`, so build it as an app
+  inside a LARP v1.2.3 workspace (`cargo build --release -p larp-bary-gs`).
+- `larp-patch/larp-1.2.3-local.patch` — the modifications our `larp.exe` carries, as a diff
+  against upstream v1.2.3. Apply with `git apply`, build with `RUSTUP_TOOLCHAIN=1.98.1 cargo
+  build --release -p larp`.
+
+## License
+
+GPL-3.0 (see [`LICENSE`](LICENSE)), inherited from the FF7:Rebirth Mesh-Shaderless patch this
+proxy is forked from. Third-party notices in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
+and `proxy/dxc-licenses/`. LARP is GPL-3.0 and is not distributed here.
+
+## Credits
+
+- meshemu proxy base: FF7:Rebirth Mesh-Shaderless patch by JamieTheAnything and contributors
+- LARP: the layer, the shader emitter, and the console-shader translation
+- The GS, batching, root-signature work and the measurements: this project

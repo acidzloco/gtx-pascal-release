@@ -1,0 +1,16 @@
+out/
+build/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.bak
+*.dxil
+*.zip
+cache/
+logs/
+dump/
+precache/
+__pycache__/
+.vs/

@@ -1,0 +1,11 @@
+[package]
+name = "larp-bary-gs"
+description = "Barycentrics emulation GS for a VS/PS pair (meshemu on Pascal)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+larp-shader.workspace = true
