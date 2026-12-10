@@ -26,6 +26,20 @@ The launcher prints `send folder: ...\Larp\logs\gtx-<time>`. Zip that folder and
 Known crash: first draw of some mesh+bary-GS pairs, `Error_DMA_PageFault`, address 0. It is being
 worked on; a log folder is the most useful thing you can give.
 
+## Ex-mining card?
+A large share of GTX 1070/1080/1080 Ti in the wild are ex-mining units. Before reporting a crash,
+separate the card from the proxy:
+
+- run a VRAM test (`memtest_vulkan`, or OCCT's VRAM test) for 10 minutes. Errors there are the
+  card, not this proxy — no amount of layer work fixes bad memory.
+- mining BIOS: undervolt/clock tables survive a driver reinstall. Set the card back to stock
+  (reflash the stock BIOS, or at least remove the undervolt) before testing.
+- watch the hotspot/memory temperature under load; worn pads on a 24/7 card throttle or crash in
+  ways that look like a driver fault.
+- the proxy's own known crash reports `Error_DMA_PageFault` with **address 0** in a fragment
+  shader and a `landing at the removal` line naming pipelines. A random `0x887A0005` with no such
+  line, or artifacts/black screen before any crash, points at the card or driver instead.
+
 ## Too slow
 - close browsers/renderers/OBS during the run — this path is CPU-bound
 - `-Level 2` lowers the ambient fill cost a little
