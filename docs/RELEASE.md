@@ -18,12 +18,21 @@ LARP_AMBIENT = 4.0            LARP_AMBIENT_REACH = 0.85
 LARP_AMBIENT_ESTIMATE = 1.2   LARP_AMBIENT_ESTIMATE_FLOOR = 0.008
 LARP_AMBIENT_MOST = 2.5       LARP_FRAME_RATE = 30        LARP_AUDIO_LOCK = 1
 MESHEMU_BATCH = 1             LARP_SUBRENDER_WORKERS = 6  output 1920x1080
+LARP_SKIP_PIPELINES = f22a76fcb967ee59,b58eb3ca6ee46427,f607780aa8e502d0
 ```
 
+The three skipped shaders are indirect-lighting programs that walk ray-tracing structures nothing builds
+on this card, so they read freed memory: indoors that shows as white grain on floors, parquet and clothing.
+Dropping their pipelines costs no measurable fps (measured on a GTX 1080 build of the same title). Ported
+from the GTX10 pack's preset; **the A/B on this build is still pending** — if indoors loses an indirect
+term, take the line out and report it.
+
 One profile covers sunrise, midday, dusk and midnight: the light floor follows the frame's own radiance
-instead of a single number, so the title's own auto-exposure is not pushed into crushing the sky. The
-estimate's multiplier must stay below 1 (deVIant's own default is 0.6): at 3.0 the lifted ground fed the
-radiance that set the next frame's floor, the floor climbed to its ceiling, and the sky went black at dawn.
+instead of a single number, so the title's own auto-exposure is not pushed into crushing the sky. The gain
+ships at **1.2**, and the ceiling is not 1.0 — deVIant's own default is 0.6, and at 3.0 the lifted ground
+fed the radiance that set the next frame's floor, the floor climbed to its ceiling, and the sky went black
+at dawn. 1.2 measured clean at all four times of day; the guard against a runaway is the measured value,
+not the number being under 1.
 
 `MOST` is what removed the glitter. The title's probe resolve leaves, indoors and at night, blocks of what
 its probes' memory held; the stand-in used to return early for any pixel already at or above the floor, so
@@ -54,8 +63,15 @@ closed by the proxy lowering `attributeAtVertex` — see `docs/TROUBLESHOOTING.m
 - The ambient pass's own GPU cost in ms is not measured (a `-Level 0` A/B at a fixed spot would settle it).
   It matters for 1060/1070, not for the 1080 Ti numbers above.
 - The preset was measured on a 1080 Ti only. It should hold on a 1070; that is unverified.
-- `tools/aav_ids.txt` holds 45 digests of the title's own shader containers. They are digests, not code, and
-  the proxy falls back to trying a shader anyway when its id is not listed — but a public release should read
-  the barycentrics flag instead and ship no digests at all.
+- `tools/aav_ids.txt` holds 45 digests of the title's own shader containers. They are digests, not code, but
+  the list is also the trigger: a shader whose id is not in it is never lowered (it keeps its original
+  container). A public release should decide from the barycentrics flag, or by the mesh-pair rule
+  (`pascal-gtx10`'s converter lowers every PS paired with a mesh shader), and ship no digests at all.
+- The 63 min 50 s run closes the two crash families it exercised, not the class: a mesh pair that needs a
+  barycentric GS and gets none is still a candidate, and `tools/aav_ids.txt` only lists the ones seen so far
+  (a pair outside the list keeps its original shader and can fault on its first draw).
+- The reflection clamp (`crates/larp-gpu/src/reflection.rs`) is compiled into this binary but the launcher
+  leaves it off (`LARP_AMBIENT_REFLECTION` unset). The water-speckle A/B on this build is **not done**: the
+  first run to spend is one spot of open water, same time of day, off against `-Reflection 2`.
 - Deep interior shadows in daylight are still dark. A 13-tap local mean cannot reach light far outside its
   window; that needs a real gather, which is not in this release.

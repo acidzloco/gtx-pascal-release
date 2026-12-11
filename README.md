@@ -4,8 +4,10 @@ A drop-in `d3d12.dll` that lets a Pascal GPU (GTX 1060 / 1070 / 1080 / 1080 Ti �
 shaders, DXR tier 1.0) run a current console title that draws all of its geometry with mesh
 shaders, through [LARP](https://github.com/larpcity/larp) on Windows.
 
-Built and measured on a GTX 1080 Ti. **Status: experimental.** The game runs; it still crashes
-on a known class of draw (see [Known issues](#known-issues)).
+Built and measured on a GTX 1080 Ti. **Status: experimental.** The game runs, and the longest run on
+record is 63 min 50 s (night → flight → day, 0 device removals). The two crash families measured on
+12-10/12-11 are closed by the proxy lowering `attributeAtVertex`; the general class (any mesh pair
+that needs a barycentric GS) is not proven closed — see [Known issues](#known-issues).
 
 This repository contains **no game data**. You need your own copy of the game and a working
 LARP v1.2.3 install.
@@ -38,6 +40,7 @@ do without geometry hardware:
 |---|---|
 | GPU | GTX 1060 6 GB or better (Pascal). 3-4 GB cards: expect crashes/out-of-memory |
 | Driver | tested on 581.57 — report your version |
+| Python | Python 3.6+ on PATH (`py -3` or `python`). The proxy runs `tools/aav_fix.py` to lower `attributeAtVertex`; without it those shaders stay original and the known first-draw crash returns. After installing it, delete `Larp\bin\meshemu\cache\noaav\*.failed`. |
 | Host | LARP v1.2.3 (full Windows release), `configure.cmd` done, your own game copy |
 | OS | Windows 10/11 x64 |
 
@@ -73,10 +76,20 @@ Emulation is ~48 % of GPU time; the run is CPU-bound. Expect roughly: 1080 Ti 14
 - **Crash on the first draw of some mesh+bary-GS pairs** (`Error_DMA_PageFault`, address 0,
   fragment shader, device removed), typically 2-16 minutes in. Every root argument is present at
   the fault; suspect the `t252` offset coming from `UserData` constant buffer 0 on first use.
-  Not fixed. If you hit it, send the log folder — it moves the diagnosis.
+  The two families measured here (`ps=37e1433b`, then `68c114bb`) are **closed** by the proxy
+  lowering `attributeAtVertex` (`tools/aav_fix.py`) — 63 min 50 s afterwards with 0 device
+  removals. The general class is **not** proven closed: a pair that needs a barycentric GS and has
+  none is still a candidate. If you hit one, send the log folder — it moves the diagnosis.
 - First launch is slow: LARP translates ~90 000 pipelines and the proxy converts mesh shaders on
   demand. 15-30 minutes of pinned CPU on a modern 8-core is normal. Do not kill it.
 - Skinning/mesh quality is emulated, not native: 48 of 8 058 VS/PS register pairs have no remap.
+- **Speckles on water and wet surfaces** (single bright pixels — "fireflies"). Reflection rays that miss
+  without hardware ray tracing leave holes and probe garbage in the reflection resolve. `run-gtx.ps1
+  -Reflection 2` caps each reflected pixel against its 3x3 neighbourhood and fills empty ones
+  (`LARP_AMBIENT_REFLECTION`; it ships off because the A/B on this build is still pending). The gain is how
+  many times its 3x3 neighbours' mean a pixel may be, so higher is looser — 2 first, 3-4 if the cloud
+  reflection looks soft, lower only if the dots survive. The matte-surface version of the same artefact is
+  what `LARP_AMBIENT_MOST` clamps.
 
 ## Not included (deliberately)
 

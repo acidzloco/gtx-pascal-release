@@ -23,8 +23,25 @@ The launcher prints `send folder: ...\Larp\logs\gtx-<time>`. Zip that folder and
 - how long you played and what was on screen
 - whether it was the first time that model/area appeared
 
-Known crash: first draw of some mesh+bary-GS pairs, `Error_DMA_PageFault`, address 0. It is being
-worked on; a log folder is the most useful thing you can give.
+Known crash: first draw of some mesh+bary-GS pairs, `Error_DMA_PageFault`, address 0. The two families
+measured on 12-10/12-11 (`ps=37e1433b`, then `68c114bb`) are closed by the proxy lowering
+`attributeAtVertex`, and a 63 min 50 s run afterwards took 0 device removals; the general class is not
+proven closed. A log folder is the most useful thing you can give.
+
+## Python missing (a crash that looks unfixable)
+The proxy lowers `attributeAtVertex` by running `tools\aav_fix.py`, so it needs a Python 3.6+ it can start
+(`py -3`, then `python`; the script uses f-strings). Two different lines, two different problems, both in
+`Larp\bin\meshemu\meshemu.log` (not `Larp\bin\convert.log`, and not `Larp\cache`):
+
+- `aav: could not start py -3 (2)` / `aav: could not start python (2)` — no usable interpreter: the process
+  was never created, so nothing was even attempted.
+- `aav: FAILED <id> via <interpreter>` — the interpreter ran but the rewrite did not produce a container;
+  its own output is appended to `Larp\bin\meshemu\convert.log`.
+
+Either way the shader keeps its original container, the first-draw fault comes back, and the proxy leaves
+`Larp\bin\meshemu\cache\noaav\<id>.failed` so it never retries it. Install Python 3.6+, delete those
+`.failed` files, and run again — the launcher now warns about this before launch and counts any markers
+it finds.
 
 ## Ex-mining card?
 A large share of GTX 1070/1080/1080 Ti in the wild are ex-mining units. Before reporting a crash,
