@@ -12,6 +12,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <thread>
+#include <condition_variable>
+#include <deque>
 #include <vector>
 
 #include "nullvs.h"
@@ -81,6 +83,91 @@ static void Log(const char* fmt, ...) {
         if (_n.fetch_add(1) < (limit)) Log(__VA_ARGS__);   \
     } while (0)
 
+// ---------------------------------------------------------------------------------------------
+// Hitch meter: a freeze the player feels is a gap in the app thread's own command recording, and the
+// proxy sees every thunked list call (ThunkPre) plus every DispatchMesh / ExecuteIndirect / SetPipelineState.
+// A gap of at least MESHEMU_HITCH_MS (default 250) between two calls is one freeze; the line repeats once
+// a second. At 15 fps a frame is 66 ms and a 2-3 frame GPU wait is normal, so a threshold under ~4 frames
+// would count every slow frame as a freeze. A build inside a draw, a driver lock held by a build thread and
+// a fence wait all show up here, which is why this is the number to compare before and after a change
+// ("freeze berapa kali per minit").
+// ---------------------------------------------------------------------------------------------
+
+static std::atomic<uint64_t> g_skippedDispatchMesh{0}, g_skippedIndirect{0};  // defined here: the hitch line reads them
+static std::atomic<ULONGLONG> g_beatLast{0}, g_beatCalls{0};
+static std::atomic<ULONGLONG> g_hitchWin{0}, g_hitchAll{0}, g_hitchTicksWin{0}, g_hitchTicksWinMax{0},
+    g_hitchTicksAll{0};
+// Per-thread gaps: the global counter above only sees a stall when *every* thread is quiet, so a 3 s build on
+// one title thread is masked by another thread still recording (measured 11 gaps against 132 builds in one
+// run). A thread's own gap is the one the player feels.
+static std::atomic<ULONGLONG> g_thrWin{0}, g_thrAll{0}, g_thrWinMax{0}, g_thrAllMax{0};
+static std::atomic<ULONGLONG> g_thrParked{0};  // per-thread gaps over kParkedMs: a thread that woke up after
+                                              // being idle, not a stall the player felt (measured 62.9 s of it
+                                              // during loading, from threads that record once a minute)
+constexpr ULONGLONG kParkedMs = 5000;
+static thread_local ULONGLONG t_beatLast = 0;
+static ULONGLONG g_hitchMs = 250;
+static std::atomic<bool> g_beatStarted{false};
+
+static void HitchMonitor() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    ULONGLONG t0 = GetTickCount64();
+    for (;;) {
+        Sleep(1000);
+        ULONGLONG calls = g_beatCalls.exchange(0);
+        ULONGLONG n = g_hitchWin.exchange(0), sum = g_hitchTicksWin.exchange(0);
+        ULONGLONG win = g_hitchTicksWinMax.exchange(0);
+        ULONGLONG tn = g_thrWin.exchange(0), tw = g_thrWinMax.exchange(0);
+        Log("hitch: %llu s, %llu list calls/s, gap >=%llu ms: all-threads %llu this second (%llu ms, longest %llu ms)"
+            " total %llu longest %llu ms; per-thread %llu this second longest %llu ms, total %llu longest %llu ms;"
+            " parked %llu; skipped mesh direct %llu indirect %llu",
+            (GetTickCount64() - t0) / 1000, (unsigned long long)calls, (unsigned long long)g_hitchMs,
+            (unsigned long long)n, (unsigned long long)sum, (unsigned long long)win,
+            (unsigned long long)g_hitchAll.load(), (unsigned long long)g_hitchTicksAll.load(),
+            (unsigned long long)tn, (unsigned long long)tw,
+            (unsigned long long)g_thrAll.load(), (unsigned long long)g_thrAllMax.load(),
+            (unsigned long long)g_thrParked.load(),
+            (unsigned long long)g_skippedDispatchMesh.load(), (unsigned long long)g_skippedIndirect.load());
+    }
+}
+
+// Called on the app thread at every point the app submits or records work.
+static inline void Beat() {
+    ULONGLONG now = GetTickCount64();
+    // Two app threads can exchange out of timestamp order, so `prev` can be the newer stamp: `now > prev`
+    // keeps the unsigned difference from underflowing into a fake multi-year freeze (seen in a real run:
+    // total 11 with longest 18446744073709551601 ms).
+    ULONGLONG prev = g_beatLast.exchange(now, std::memory_order_relaxed);
+    ULONGLONG thPrev = t_beatLast;
+    t_beatLast = now;
+    g_beatCalls.fetch_add(1, std::memory_order_relaxed);
+    auto bump = [](std::atomic<ULONGLONG>& n, std::atomic<ULONGLONG>& mx, ULONGLONG gap) {
+        n.fetch_add(1, std::memory_order_relaxed);
+        ULONGLONG w = mx.load(std::memory_order_relaxed);
+        while (gap > w && !mx.compare_exchange_weak(w, gap)) {}
+    };
+    if (prev && now > prev && now - prev >= g_hitchMs) {
+        ULONGLONG gap = now - prev;
+        bump(g_hitchAll, g_hitchTicksAll, gap);
+        g_hitchWin.fetch_add(1, std::memory_order_relaxed);
+        g_hitchTicksWin.fetch_add(gap, std::memory_order_relaxed);
+        ULONGLONG w = g_hitchTicksWinMax.load(std::memory_order_relaxed);
+        while (gap > w && !g_hitchTicksWinMax.compare_exchange_weak(w, gap)) {}
+    }
+    if (thPrev && now > thPrev && now - thPrev >= kParkedMs) {
+        g_thrParked.fetch_add(1, std::memory_order_relaxed);
+    } else if (thPrev && now > thPrev && now - thPrev >= g_hitchMs) {
+        bump(g_thrAll, g_thrAllMax, now - thPrev);
+        g_thrWin.fetch_add(1, std::memory_order_relaxed);
+        ULONGLONG w = g_thrWinMax.load(std::memory_order_relaxed);
+        while (now - thPrev > w && !g_thrWinMax.compare_exchange_weak(w, now - thPrev)) {}
+    }
+    if (!g_beatStarted.load(std::memory_order_acquire)) {
+        bool expected = false;
+        if (g_beatStarted.compare_exchange_strong(expected, true)) std::thread(HitchMonitor).detach();
+    }
+}
+
 static bool ReadFileBytes(const std::wstring& path, std::vector<char>& out) {
     FILE* f = _wfopen(path.c_str(), L"rb");
     if (!f) return false;
@@ -104,6 +191,62 @@ static bool WriteFileBytes(const std::wstring& path, const void* data, size_t n)
 }
 
 static std::wstring Widen(const std::string& s) { return std::wstring(s.begin(), s.end()); }
+
+// --- Driver pipeline blobs (cache\pso\) ---------------------------------------------------------
+// GetCachedBlob() is the driver's compiled state for a pipeline: creating from it skips the compile. In the
+// measured first launch the emulated pipelines cost 44 s of cs + 129 s of graphics compiles, all of it during
+// loading. The key has to cover the render state as well as the shaders, because one (ms, ps) pair can be
+// created with several blend/depth/RT variants and a blob only matches the stream it came from. A blob the
+// driver refuses (driver update, changed state) falls back to a normal compile and is rewritten, so the cache
+// heals itself instead of pinning an old driver's blobs forever.
+static std::atomic<uint64_t> g_blobCsHit{0}, g_blobGfxHit{0}, g_blobStale{0}, g_csDedup{0}, g_blobWritten{0};
+static std::atomic<uint64_t> g_blobCsStale{0}, g_blobGfxStale{0};  // per kind: a blob the driver refused
+static bool g_noPsoBlob = false;  // MESHEMU_NO_PSO_BLOB=1: ignore the cache (bisect a suspected bad blob)
+
+static std::wstring BlobPath(const std::string& key, bool compute) {
+    CreateDirectoryW((g_dir + L"cache").c_str(), nullptr);
+    CreateDirectoryW((g_dir + L"cache\\pso").c_str(), nullptr);
+    return g_dir + L"cache\\pso\\" + Widen(key) + (compute ? L".cs.blob" : L".gfx.blob");
+}
+
+static uint64_t FnvBytes(uint64_t h, const void* p, size_t n) {
+    const unsigned char* c = (const unsigned char*)p;
+    for (size_t i = 0; i < n; i++) {
+        h ^= c[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static std::string Hex16(uint64_t v) {
+    char b[20];
+    snprintf(b, sizeof b, "%016llx", (unsigned long long)v);
+    return b;
+}
+
+// State hash of a pipeline stream plus the bary-GS flag (definition below: it needs SubObjSize). A stream
+// carries the root signature as a pointer, so hashing it raw would make every run's key different.
+static std::string StateHash(const std::vector<char>& state, ID3D12RootSignature* rs, bool gs);
+
+static bool ReadBlob(const std::string& key, bool compute, std::vector<char>& out) {
+    return ReadFileBytes(BlobPath(key, compute), out) && !out.empty();
+}
+
+static void WriteBlob(const std::string& key, bool compute, ID3D12PipelineState* pso) {
+    if (!pso) return;
+    ID3DBlob* blob = nullptr;
+    if (FAILED(pso->GetCachedBlob(&blob)) || !blob) return;
+    // Two build threads can be converting the same pair, and a reader must never see a half-written blob (that
+    // read fails as "stale" and costs a full recompile): write a temp file, then replace atomically.
+    std::wstring path = BlobPath(key, compute),
+                 tmp = path + L"." + std::to_wstring(GetCurrentThreadId()) + L".tmp";
+    if (WriteFileBytes(tmp, blob->GetBufferPointer(), blob->GetBufferSize()) &&
+        MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+        g_blobWritten.fetch_add(1, std::memory_order_relaxed);
+    else
+        DeleteFileW(tmp.c_str());
+    blob->Release();
+}
 
 // DXIL containers carry a 16-byte digest at offset 4; use it as the shader's identity.
 static std::string ShaderId(const D3D12_SHADER_BYTECODE& bc) {
@@ -247,6 +390,10 @@ struct RsInfo {
     // Same parameter layout with mesh/ALL params visible to compute and other stage-only params turned into
     // placeholders, so graphics root arguments can be replayed by index for the mesh-as-compute dispatch.
     ID3D12RootSignature* compute = nullptr;
+    // FNV-1a of the serialized signatures: the pointer changes every run, the contents do not, so a pipeline
+    // blob key has to use these instead of the pointer.
+    uint64_t hash = 0;         // the signature the app gets
+    uint64_t computeHash = 0;  // the compute variant the cs pipeline is built with
 };
 
 static std::shared_mutex g_rsMu;
@@ -256,6 +403,11 @@ static RsInfo* FindRs(ID3D12RootSignature* rs) {
     std::shared_lock<std::shared_mutex> lk(g_rsMu);
     auto it = g_rs.find(rs);
     return it == g_rs.end() ? nullptr : &it->second;
+}
+
+static uint64_t RsContentHash(ID3D12RootSignature* rs) {
+    RsInfo* i = rs ? FindRs(rs) : nullptr;
+    return i ? i->hash : 0;
 }
 
 static UINT RootCost(const D3D12_ROOT_PARAMETER1& p) {
@@ -405,8 +557,11 @@ static HRESULT STDMETHODCALLTYPE Hk_CreateRootSignature(ID3D12Device* self, UINT
     ID3DBlob* nb = RewriteRootSignature(blob, len, info, &cb);
     HRESULT hr = nb ? orig(self, nodeMask, nb->GetBufferPointer(), nb->GetBufferSize(), riid, out)
                     : orig(self, nodeMask, blob, len, riid, out);
+    info.hash = nb ? FnvBytes(1469598103934665603ull, nb->GetBufferPointer(), nb->GetBufferSize())
+                   : FnvBytes(1469598103934665603ull, blob, len);
     if (cb) {
         HRESULT chr = orig(self, nodeMask, cb->GetBufferPointer(), cb->GetBufferSize(), IID_PPV_ARGS(&info.compute));
+        if (SUCCEEDED(chr)) info.computeHash = FnvBytes(1469598103934665603ull, cb->GetBufferPointer(), cb->GetBufferSize());
         if (FAILED(chr)) {
             Log("compute variant root signature failed %08x", chr);
             info.compute = nullptr;
@@ -472,6 +627,33 @@ static size_t SubObjSize(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t) {
     default: return 0;
     }
 }
+// Walks the stream's subobjects and hashes them, substituting the root signature's content hash for its
+// pointer: same contents on another object (or in another run) then produce the same key, and a signature whose
+// layout actually changed produces a new one.
+static std::string StateHash(const std::vector<char>& state, ID3D12RootSignature* rs, bool gs) {
+    uint64_t h = 1469598103934665603ull;
+    size_t off = 0;
+    while (off + 8 <= state.size()) {
+        auto t = *(const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE*)(state.data() + off);
+        size_t sz = SubObjSize(t);
+        if (!sz || off + sz > state.size()) {
+            h = FnvBytes(h, state.data() + off, state.size() - off);  // unknown layout: hash the rest raw
+            off = state.size();
+            break;
+        }
+        if (t == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE) {
+            uint64_t sub = RsContentHash(rs);
+            h = FnvBytes(h, &t, sizeof t);
+            h = FnvBytes(h, &sub, sizeof sub);
+        } else {
+            h = FnvBytes(h, state.data() + off, sz);
+        }
+        off += sz;
+    }
+    h = FnvBytes(h, &gs, sizeof gs);
+    return Hex16(h);
+}
+
 
 struct StreamView {
     struct Item {
@@ -645,6 +827,89 @@ static bool Lower16(const D3D12_SHADER_BYTECODE& bc, std::vector<char>& out) {
               ReadFileBytes(dst, out);
     Log("lowered native 16-bit shader %s: %s (%llu ms)", id.c_str(), ok ? "ok" : "FAILED, see convert.log",
         (unsigned long long)(GetTickCount64() - t0));
+    return ok;
+}
+
+// --- attributeAtVertex lowering (pascal) ---------------------------------------------------------
+// 167 of the title's pixel shaders read an attribute per vertex (dx.op.attributeAtVertex, opcode 137). LARP
+// strips the Barycentrics flag so Pascal accepts those pipelines (dxil.dll reports "Flags declared=1075314704,
+// actual=1079509008" on the container it emits), but GP102 has no per-vertex attribute fetch: the first draw
+// reads address 0 and the device is removed. tools\aav_fix.py rewrites the calls as dx.op.loadInput and
+// re-signs with Microsoft's validator. The shader already recomputes the interpolation from SV_Barycentrics,
+// so the per-vertex terms become zero and the result is the hardware-interpolated value (flat until the
+// interpolation-mode flip lands, but correct enough to stop the fault).
+// The container carries no plain ASCII, so the proxy decides by shader id from tools\aav_ids.txt, never by
+// scanning bytes. A failure leaves the original shader in place and is remembered (cache\noaav\<id>.failed).
+static std::once_flag g_aavOnce;
+static std::unordered_set<std::string> g_aavIds;
+static bool AavWanted(const std::string& id) {
+    std::call_once(g_aavOnce, [] {
+        std::vector<char> t;
+        if (!ReadFileBytes(g_dir + L"tools\\aav_ids.txt", t)) return;
+        std::string s(t.begin(), t.end()), cur;
+        for (char c : s) {
+            if (c == '\n' || c == '\r' || c == ' ') {
+                if (cur.size() == 32) g_aavIds.insert(cur);
+                cur.clear();
+            } else {
+                cur += c;
+            }
+        }
+        if (cur.size() == 32) g_aavIds.insert(cur);
+        Log("aav: %zu shader ids listed in tools\\aav_ids.txt", g_aavIds.size());
+    });
+    return g_aavIds.count(id) != 0;
+}
+
+// Lowered shader for `id`, from cache or by running tools\aav_fix.py. False = keep the original.
+static bool LowerAav(const std::string& id, const std::vector<char>& ps, std::vector<char>& out) {
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    std::wstring dst = g_dir + L"cache\\noaav\\" + Widen(id) + L".dxil";
+    if (ReadFileBytes(dst, out) && !out.empty()) return true;
+    std::wstring bad = g_dir + L"cache\\noaav\\" + Widen(id) + L".failed";
+    if (GetFileAttributesW(bad.c_str()) != INVALID_FILE_ATTRIBUTES) return false;
+    CreateDirectoryW((g_dir + L"cache\\noaav").c_str(), nullptr);
+    std::wstring in = g_dir + L"cache\\noaav\\" + Widen(id) + L".in.dxil";
+    if (!WriteFileBytes(in, ps.data(), ps.size())) {
+        if (GetFileAttributesW(in.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    }
+    std::wstring tools = g_dir + L"tools\\";
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
+    HANDLE logf = CreateFileW((g_dir + L"convert.log").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              &sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    // `python` in the game's environment is not guaranteed (this rig's PATH only carries one inside the agent's
+    // venv), so try the system launcher first and fall back.
+    bool ok = false;
+    ULONGLONG t0 = GetTickCount64();
+    for (const wchar_t* interp : {L"py -3", L"python"}) {
+        std::wstring cmd = std::wstring(interp) + L" -I \"" + tools + L"aav_fix.py\" \"" + in + L"\" \"" + dst + L"\"";
+        STARTUPINFOW si = {sizeof(si)};
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = si.hStdError = logf;
+        PROCESS_INFORMATION pi = {};
+        if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
+                            nullptr, tools.c_str(), &si, &pi)) {
+            LOG_N(3, "aav: could not start %ls (%lu)", interp, GetLastError());
+            continue;
+        }
+        WaitForSingleObject(pi.hProcess, 30000);
+        DWORD code = ~0u;
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        ok = code == 0 && ReadFileBytes(dst, out) && !out.empty();
+        Log("aav: %s %s via %ls (%llu ms)", ok ? "lowered" : "FAILED", id.c_str(), interp,
+            (unsigned long long)(GetTickCount64() - t0));
+        if (ok) break;
+        DeleteFileW(dst.c_str());
+    }
+    if (logf != INVALID_HANDLE_VALUE) CloseHandle(logf);
+    if (!ok) {
+        DeleteFileW(dst.c_str());
+        WriteFileBytes(bad, "", 0);
+    }
+    DeleteFileW(in.c_str());
     return ok;
 }
 
@@ -865,6 +1130,7 @@ static bool GetBaryGs(const EmuPso* e, const std::vector<char>& vsBytes, std::ve
 
 // Build the emulation pipelines for e from the cache. Returns false (with reason) if not possible yet.
 static bool BuildEmu(EmuPso* e, ID3D12Device2* dev, const char** why) {
+    ULONGLONG tb0 = GetTickCount64(), tbCs = 0, tbGs = 0, tbGfx = 0;
     std::vector<char> csBytes, vsBytes, metaBytes;
     std::wstring cache = g_dir + L"cache\\";
     if (e->amplification) { *why = "amplification shader"; return false; }
@@ -901,12 +1167,70 @@ static bool BuildEmu(EmuPso* e, ID3D12Device2* dev, const char** why) {
     ID3D12PipelineState *cs = nullptr, *gfx = nullptr;
     static std::mutex s_badMu; static std::unordered_set<std::string> s_badPso; std::string psoKey = e->ms + ":" + e->ps;
     { std::lock_guard<std::mutex> lk(s_badMu); if (s_badPso.count(psoKey)) { *why = "graphics PSO failed before"; return false; } }
-    HRESULT hr = dev->CreateComputePipelineState(&cd, IID_PPV_ARGS(&cs));
-    if (FAILED(hr)) {
+    // The cs is per converted shader, NOT per mesh shader id: one mesh shader has one .cs10 per pixel shader it is
+    // paired with, and those differ in vertex layout (measured on this rig: ms 000d4ff5f161 -> cs 7ada50a3cab0 with
+    // rowBytes 16 / idxRegion 115,043,328 and cs cd4b8452eb21 with rowBytes 40 / idxRegion 61,945,344). Sharing one
+    // cs across layouts writes vertices where the VS does not read them: broken surfaces and out-of-bounds scratch,
+    // which removes the device. Key on the cs digest, so identical conversions still dedupe and different ones never
+    // collide.
+    ULONGLONG tc = GetTickCount64();
+    HRESULT hr = E_FAIL;
+    {
+        static std::mutex csMu;
+        static std::unordered_map<std::string, ID3D12PipelineState*> csCache;
+        std::lock_guard<std::mutex> lk(csMu);
+        std::string csId = ShaderId(cd.CS);
+        std::string csKey = csId + "@" + Hex16(ri->computeHash);
+        auto it = csCache.find(csKey);
+        if (it != csCache.end()) {
+            cs = it->second;
+            cs->AddRef();
+            g_csDedup.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            // Same identity as the in-memory cache: the cs digest plus the compute signature's contents (the cs
+            // pipeline is built against that signature, so its layout belongs in the key too).
+            std::string csBlobKey = csId + "_cs_" + Hex16(ri->computeHash);
+            std::vector<char> blob;
+            bool haveBlob = !g_noPsoBlob && ReadBlob(csBlobKey, true, blob);
+            if (haveBlob) {
+                cd.CachedPSO.pCachedBlob = blob.data();
+                cd.CachedPSO.CachedBlobSizeInBytes = blob.size();
+                hr = dev->CreateComputePipelineState(&cd, IID_PPV_ARGS(&cs));
+            }
+            if (!cs) {
+                if (haveBlob) {
+                    g_blobStale.fetch_add(1, std::memory_order_relaxed);
+                    g_blobCsStale.fetch_add(1, std::memory_order_relaxed);
+                    LOG_N(5, "cs blob for ms=%s refused %08x; compiling", e->ms.c_str(), hr);
+                }
+                cd.CachedPSO = {};
+                hr = dev->CreateComputePipelineState(&cd, IID_PPV_ARGS(&cs));
+                if (SUCCEEDED(hr) && cs && !g_noPsoBlob) WriteBlob(csBlobKey, true, cs);
+            } else {
+                g_blobCsHit.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (cs) {
+                cs->AddRef();  // the cache's own reference: a later failure path releases the caller's
+                csCache[csKey] = cs;
+            }
+        }
+    }
+    tbCs = GetTickCount64() - tc;
+    if (!cs) {
         Log("CreateComputePipelineState for ms=%s%s failed %08x", e->ms.c_str(), precached ? " (precached)" : "", hr);
         precacheFailed();
         *why = "compute PSO failed";
         return false;
+    }
+    // attributeAtVertex lowering for the 167 shaders that use it (see LowerAav): the pair's PS is replaced
+    // before the pipeline is built, and the blob key carries _aav so the old bytes never come back from cache.
+    bool psAav = false;
+    if (!e->psBytes.empty() && AavWanted(e->ps)) {
+        std::vector<char> fixed;
+        if (LowerAav(e->ps, e->psBytes, fixed)) {
+            e->psBytes = fixed;
+            psAav = true;
+        }
     }
     StreamBuilder b;
     b.raw(e->baseStream.data(), e->baseStream.size());
@@ -917,7 +1241,10 @@ static bool BuildEmu(EmuPso* e, ID3D12Device2* dev, const char** why) {
     // (a missing draw beats a device removal).
     std::vector<char> gsBytes;
     if (!g_noBaryGs && PsReadsLarpBary(e->psBytes)) {
-        if (!GetBaryGs(e, vsBytes, gsBytes)) {
+        ULONGLONG tg = GetTickCount64();
+        bool gsOk = GetBaryGs(e, vsBytes, gsBytes);
+        tbGs = GetTickCount64() - tg;
+        if (!gsOk) {
             cs->Release();
             *why = "bary GS unavailable";
             return false;
@@ -925,9 +1252,38 @@ static bool BuildEmu(EmuPso* e, ID3D12Device2* dev, const char** why) {
         b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, D3D12_SHADER_BYTECODE{gsBytes.data(), gsBytes.size()});
     }
     b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
-    auto nd = b.desc();
-    hr = ORIG(t_devCreatePipelineState, dev, HRESULT(STDMETHODCALLTYPE*)(ID3D12Device2*, const D3D12_PIPELINE_STATE_STREAM_DESC*,
-                                                                       REFIID, void**))(dev, &nd, IID_PPV_ARGS(&gfx));
+    // The blob key covers the render state (baseStream) and whether the bary GS is in the stream: one (ms, ps)
+    // pair can have several state variants, and a blob only matches the stream it was compiled from.
+    std::string gfxKey =
+        e->ms + "_" + e->ps + "_" + StateHash(e->baseStream, e->rs, !gsBytes.empty()) + (psAav ? "_aav" : "");
+    std::vector<char> gfxBlob;
+    bool haveGfxBlob = !g_noPsoBlob && ReadBlob(gfxKey, false, gfxBlob);
+    StreamBuilder bBlob = b;
+    if (haveGfxBlob)
+        bBlob.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO,
+                  D3D12_CACHED_PIPELINE_STATE{gfxBlob.data(), (SIZE_T)gfxBlob.size()});
+    auto createGfx = [&](StreamBuilder& sb) {
+        auto d = sb.desc();
+        return ORIG(t_devCreatePipelineState, dev,
+                    HRESULT(STDMETHODCALLTYPE*)(ID3D12Device2*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**))(
+            dev, &d, IID_PPV_ARGS(&gfx));
+    };
+    ULONGLONG tf = GetTickCount64();
+    hr = createGfx(bBlob);
+    if (SUCCEEDED(hr)) {
+        if (haveGfxBlob)
+            g_blobGfxHit.fetch_add(1, std::memory_order_relaxed);
+        else if (!g_noPsoBlob)
+            WriteBlob(gfxKey, false, gfx);
+    } else if (haveGfxBlob) {
+        // A blob the driver refuses (driver update, changed state) must not pin the cache: compile, rewrite.
+        g_blobStale.fetch_add(1, std::memory_order_relaxed);
+        g_blobGfxStale.fetch_add(1, std::memory_order_relaxed);
+        LOG_N(20, "gfx blob for ms=%s ps=%s refused %08x; compiling", e->ms.c_str(), e->ps.c_str(), hr);
+        gfx = nullptr;
+        hr = createGfx(b);
+        if (SUCCEEDED(hr) && gfx && !g_noPsoBlob) WriteBlob(gfxKey, false, gfx);
+    }
     if (FAILED(hr)) {
         // A precached conversion skips convert.py's VS/PS linkage check, so this failure is the
         // expected one; the per-pair conversion requested below is its repair. Do not lock the
@@ -943,6 +1299,10 @@ static bool BuildEmu(EmuPso* e, ID3D12Device2* dev, const char** why) {
         *why = "graphics PSO failed";
         return false;
     }
+    tbGfx = GetTickCount64() - tf;
+    if (GetTickCount64() - tb0 >= 100)
+        LOG_N(400, "slow build %llu ms (cs %llu, bary gs %llu, graphics %llu) ms=%s ps=%s%s",
+              GetTickCount64() - tb0, tbCs, tbGs, tbGfx, e->ms.c_str(), e->ps.c_str(), gsBytes.empty() ? "" : " +gs");
     if (precached) LOG_N(50, "ms=%s ps=%s: precached conversion", e->ms.c_str(), e->ps.c_str());
     e->maxPrims = mp;
     e->maxGroups = maxGroups;
@@ -966,12 +1326,82 @@ static bool BuildEmu(EmuPso* e, ID3D12Device2* dev, const char** why) {
     e->cs = cs;
     e->gfx = gfx;
     e->ready.store(true, std::memory_order_release);
+    {
+        static std::atomic<uint64_t> built{0};
+        uint64_t k = built.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((k & 0x7f) == 0)
+            Log("pso cache: %llu pipelines built; cs blob %llu, cs dedupe %llu, gfx blob %llu, stale %llu "
+                "(cs %llu gfx %llu), written %llu",
+                (unsigned long long)k, (unsigned long long)g_blobCsHit.load(), (unsigned long long)g_csDedup.load(),
+                (unsigned long long)g_blobGfxHit.load(), (unsigned long long)g_blobStale.load(),
+                (unsigned long long)g_blobCsStale.load(), (unsigned long long)g_blobGfxStale.load(),
+                (unsigned long long)g_blobWritten.load());
+    }
     return true;
 }
 
 // Called at draw time for pipelines that are not ready: retry every few seconds (the background converter
 // may have produced the shaders since).
+// Async builds (default; MESHEMU_SYNC_BUILD=1 for the old way). Building an emulated pipeline compiles a cs and a
+// graphics pipeline in the driver, 0.3-3.3 s for the big ones on a GTX 1080 Ti, and it ran inside the app's
+// CreatePipelineState or its first draw: LARP logged "a draw or dispatch waited for its pipeline in play" for that
+// long, a freeze on the highway. Now a pool of background threads builds; until a pipeline is ready its draws are
+// skipped (brief pop-in instead of a freeze).
+static bool g_syncBuild = false;
+static std::mutex g_buildMu;
+static std::condition_variable g_buildCv;
+static std::deque<EmuPso*> g_buildQ;
+static std::atomic<int> g_buildThreads{0};
+static void BuildWorker();
+
+static void QueueBuild(EmuPso* e) {
+    bool expected = false;
+    if (!e->building.compare_exchange_strong(expected, true)) return;  // queued or building already
+    {
+        std::lock_guard<std::mutex> lk(g_buildMu);
+        g_buildQ.push_back(e);
+    }
+    if (g_buildThreads.load() == 0) {
+        int want = 2;
+        int zero = 0;
+        if (g_buildThreads.compare_exchange_strong(zero, want))
+            for (int i = 0; i < want; i++) std::thread(BuildWorker).detach();
+    }
+    g_buildCv.notify_one();
+}
+
+static void BuildWorker() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    for (;;) {
+        EmuPso* e;
+        {
+            std::unique_lock<std::mutex> lk(g_buildMu);
+            g_buildCv.wait(lk, [] { return !g_buildQ.empty(); });
+            e = g_buildQ.front();
+            g_buildQ.pop_front();
+        }
+        ULONGLONG t0 = GetTickCount64();
+        bool ok = false;
+        const char* why = "";
+        ID3D12Device2* d2 = nullptr;
+        if (g_emu_dev() && SUCCEEDED(g_emu_dev()->QueryInterface(IID_PPV_ARGS(&d2)))) {
+            ok = BuildEmu(e, d2, &why);
+            d2->Release();
+        } else {
+            why = "no device yet";
+        }
+        ULONGLONG ms = GetTickCount64() - t0;
+        if (ok && ms >= 100) LOG_N(300, "async build of ms=%s ps=%s took %llu ms", e->ms.c_str(), e->ps.c_str(), ms);
+        if (!ok) e->nextTry = GetTickCount64() + 3000;
+        e->building = false;
+    }
+}
+
 static bool TryLateBuild(EmuPso* e) {
+    if (!g_syncBuild) {
+        if (GetTickCount64() >= e->nextTry.load()) QueueBuild(e);
+        return false;
+    }
     ULONGLONG now = GetTickCount64();
     if (now < e->nextTry.load()) return false;
     bool expected = false;
@@ -1059,6 +1489,22 @@ static bool LowerStream16(const StreamView& sv, StreamBuilder& b, std::vector<st
 static HRESULT STDMETHODCALLTYPE Hk_CreateGraphicsPipelineState(ID3D12Device* self, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d,
                                                                 REFIID riid, void** out) {
     auto orig = ORIG(t_devCreateGraphicsPipelineState, self, decltype(&Hk_CreateGraphicsPipelineState));
+    // Proactive: Pascal ACCEPTS these pipelines and faults at draw time, so this cannot wait for FAILED.
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC aav = {};
+    std::vector<char> aavFixed;  // must outlive orig(): aav.PS points into it
+    if (d && d->PS.pShaderBytecode && d->PS.BytecodeLength) {
+        std::string id = ShaderId(d->PS);
+        if (AavWanted(id)) {
+            std::vector<char> src((const char*)d->PS.pShaderBytecode,
+                                  (const char*)d->PS.pShaderBytecode + d->PS.BytecodeLength);
+            if (LowerAav(id, src, aavFixed)) {
+                aav = *d;
+                aav.PS = {aavFixed.data(), aavFixed.size()};
+                aav.CachedPSO = {};  // a blob of the old PS would just be rejected (or worse, accepted)
+                d = &aav;
+            }
+        }
+    }
     HRESULT hr = orig(self, d, riid, out);
     if (FAILED(hr) && d) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC nd = *d;
@@ -1116,6 +1562,29 @@ static HRESULT STDMETHODCALLTYPE Hk_CreatePipelineState(ID3D12Device2* self, con
     }
     auto msBc = sv.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS);
     if (!msBc) {
+        // A VS+PS pipeline whose pixel shader reads an attribute per vertex: swap in the lowered PS and drop any
+        // cached blob (the layer's blob belongs to the unlowered shader). Pascal accepts the original and faults
+        // at the first draw, so this runs before the first attempt, not as a retry.
+        if (auto ps = sv.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS)) {
+            std::string psId = ShaderId(*ps);
+            if (AavWanted(psId)) {
+                std::vector<char> src((const char*)ps->pShaderBytecode,
+                                      (const char*)ps->pShaderBytecode + ps->BytecodeLength), fixed;
+                if (LowerAav(psId, src, fixed)) {
+                    StreamBuilder aavStream;
+                    for (auto& item : sv.items) {
+                        if (item.type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS)
+                            aavStream.add(item.type, D3D12_SHADER_BYTECODE{fixed.data(), fixed.size()});
+                        else if (item.type != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO)
+                            aavStream.raw(item.ptr, item.size);
+                    }
+                    auto ad = aavStream.desc();
+                    HRESULT ahr = orig(self, &ad, riid, out);
+                    LOG_N(50, "aav: VS+PS pipeline with lowered ps=%s -> %08x", psId.c_str(), ahr);
+                    if (SUCCEEDED(ahr)) return ahr;
+                }
+            }
+        }
         HRESULT hr = orig(self, desc, riid, out);
         if (FAILED(hr)) {
             StreamBuilder b;
@@ -1173,15 +1642,20 @@ static HRESULT STDMETHODCALLTYPE Hk_CreatePipelineState(ID3D12Device2* self, con
     HRESULT hr = orig(self, &nd, riid, out);
 
     const char* why = "";
-    bool have = SUCCEEDED(hr) && BuildEmu(e, self, &why);
+    bool have = false;
+    if (SUCCEEDED(hr) && g_syncBuild) have = BuildEmu(e, self, &why);
+    else if (SUCCEEDED(hr)) why = "queued (async build)";
     LOG_N(400, "mesh PSO ms=%s ps=%s as=%s -> %s%s %08x", e->ms.c_str(), e->ps.c_str(), as.c_str(),
           have ? "emulated" : "null: ", why, hr);
     if (SUCCEEDED(hr) && out && *out) {
         ID3D12PipelineState* pso = nullptr;
         if (SUCCEEDED(((IUnknown*)*out)->QueryInterface(IID_PPV_ARGS(&pso)))) {
-            std::unique_lock<std::shared_mutex> lk(g_psoMu);
-            g_emuPso[pso] = e;
+            {
+                std::unique_lock<std::shared_mutex> lk(g_psoMu);
+                g_emuPso[pso] = e;
+            }
             pso->Release();
+            if (!g_syncBuild) QueueBuild(e);
         }
     } else {
         delete e;
@@ -1287,7 +1761,7 @@ struct BindState {
 // MESHEMU_BATCH: a direct DispatchMesh waiting to be recorded. Its cs and draw use scratch at `base`.
 struct BatchItem {
     EmuPso* e = nullptr;
-    BindState gfx;  // the app's graphics root arguments at the call
+    UINT snap = 0;  // the app's graphics root arguments at the call: ClState::snaps[snap]
     UINT n[3] = {}, o[3] = {};
     D3D12_GPU_VIRTUAL_ADDRESS dims = 0;  // direct: the sizes in the upload ring; indirect: the cut copy in g_emu.args
     UINT64 base = 0;
@@ -1301,9 +1775,15 @@ struct BatchItem {
 
 struct ClState {
     ID3D12PipelineState* pso = nullptr;
+    EmuPso* emu = nullptr;  // the pso's emulation, cached at SetPipelineState (FindEmu took a shared lock per draw)
     std::vector<BatchItem> batch;
     std::vector<std::pair<UINT64, UINT64>> used;  // scratch ranges [a, b) the batch occupies
     UINT64 nextBase = 0;  // where AllocBase looks first: just past the last draw it placed
+    // Snapshots of gfx for the held draws: a new one only when gfx changed since the last (gfxVer), and the slots
+    // are reused between batches, so a run of draws with the same arguments costs no copies or allocations.
+    std::vector<BindState> snaps;
+    UINT nSnaps = 0;
+    uint64_t gfxVer = 1, snapVer = 0;
     D3D12_RESOURCE_STATES argsState = D3D12_RESOURCE_STATE_COMMON;  // g_emu.args in this list
     bool hasStencil = false;
     UINT stencil = 0;
@@ -1322,6 +1802,7 @@ struct ClState {
     void reset(ID3D12PipelineState* p) {
         ringN = 0; emuDirect = emuIndirect = skipped = calls = 0;
         pso = p;
+        emu = FindEmu(p);
         topo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
         hasIb = false;
         gfx.reset(nullptr);
@@ -1330,6 +1811,9 @@ struct ClState {
         batch.clear();
         used.clear();
         nextBase = 0;
+        nSnaps = 0;
+        snapVer = 0;
+        gfxVer++;
         argsState = D3D12_RESOURCE_STATE_COMMON;
         hasStencil = false;
     }
@@ -1382,7 +1866,9 @@ static void STDMETHODCALLTYPE Hk_ClClearState(List* self, ID3D12PipelineState* p
 }
 
 static void STDMETHODCALLTYPE Hk_ClSetPipelineState(List* self, ID3D12PipelineState* pso) {
+    Beat();
     Cl(self)->pso = pso;
+    Cl(self)->emu = FindEmu(pso);
     Cl(self)->trace(25);
     ORIG(t_clSetPipelineState, self, decltype(&Hk_ClSetPipelineState))(self, pso);
 }
@@ -1396,6 +1882,7 @@ static void STDMETHODCALLTYPE Hk_ClSetComputeRootSignature(List* self, ID3D12Roo
 
 static void STDMETHODCALLTYPE Hk_ClSetGraphicsRootSignature(List* self, ID3D12RootSignature* rs) {
     if (Cl(self)->gfx.rs != rs) Cl(self)->gfx.reset(rs);
+    Cl(self)->gfxVer++;
     Cl(self)->trace(30);
     ORIG(t_clSetGraphicsRootSignature, self, decltype(&Hk_ClSetGraphicsRootSignature))(self, rs);
 }
@@ -1404,6 +1891,7 @@ static void STDMETHODCALLTYPE Hk_ClSetGraphicsRootSignature(List* self, ID3D12Ro
 #define ROOT_SETTER(Name, slot, isGfx, Params, Record, Call)                                       \
     static void STDMETHODCALLTYPE Name Params {                                                    \
         BindState& bs = isGfx ? Cl(self)->gfx : Cl(self)->cmp;                                     \
+        if (isGfx) Cl(self)->gfxVer++;                                                             \
         Cl(self)->trace(slot);                                                                     \
         Record;                                                                                    \
         ((decltype(&Name))OrigFor(t_clSetRoot[slot - 31], self))Call;                              \
@@ -1644,23 +2132,46 @@ static void ToStates(List* self, ClState* s, D3D12_RESOURCE_STATES scratch) {
 }
 
 // Bind graphics root arguments as compute root arguments (same root signature).
+static bool SameArg(const RootArg& a, const RootArg& b);  // defined with the graphics-side diffing below
+
+static void SetComputeArg(List* self, UINT i, const RootArg& a) {
+    switch (a.kind) {
+    case RootArg::Table:
+        ((decltype(&Hk_CSetTable))OrigFor(t_clSetRoot[0], self))(self, i, D3D12_GPU_DESCRIPTOR_HANDLE{a.value});
+        break;
+    case RootArg::Consts:
+        ((decltype(&Hk_CSetCN))OrigFor(t_clSetRoot[4], self))(self, i, (UINT)a.consts.size(), a.consts.data(), 0);
+        break;
+    case RootArg::Cbv: ((decltype(&Hk_CSetCbv))OrigFor(t_clSetRoot[6], self))(self, i, a.value); break;
+    case RootArg::Srv: ((decltype(&Hk_CSetSrv))OrigFor(t_clSetRoot[8], self))(self, i, a.value); break;
+    case RootArg::Uav: ((decltype(&Hk_CSetUav))OrigFor(t_clSetRoot[10], self))(self, i, a.value); break;
+    default: break;
+    }
+}
+
 static void BindAsCompute(List* self, ID3D12RootSignature* rs, const BindState& b) {
     CL_ORIG(t_clSetComputeRootSignature, Hk_ClSetComputeRootSignature)(self, rs);
-    for (UINT i = 0; i < b.args.size(); i++) {
-        const RootArg& a = b.args[i];
-        switch (a.kind) {
-        case RootArg::Table:
-            ((decltype(&Hk_CSetTable))OrigFor(t_clSetRoot[0], self))(self, i, D3D12_GPU_DESCRIPTOR_HANDLE{a.value});
-            break;
-        case RootArg::Consts:
-            ((decltype(&Hk_CSetCN))OrigFor(t_clSetRoot[4], self))(self, i, (UINT)a.consts.size(), a.consts.data(), 0);
-            break;
-        case RootArg::Cbv: ((decltype(&Hk_CSetCbv))OrigFor(t_clSetRoot[6], self))(self, i, a.value); break;
-        case RootArg::Srv: ((decltype(&Hk_CSetSrv))OrigFor(t_clSetRoot[8], self))(self, i, a.value); break;
-        case RootArg::Uav: ((decltype(&Hk_CSetUav))OrigFor(t_clSetRoot[10], self))(self, i, a.value); break;
-        default: break;
-        }
+    for (UINT i = 0; i < b.args.size(); i++) SetComputeArg(self, i, b.args[i]);
+}
+
+// Compute-side twin of ApplyGfx: set the compute signature only when it changes and each root argument only when it
+// differs from the one last bound. The old path replayed all ~20 arguments on every draw, because GTA VI changes at
+// least one per-object constant or CBV per draw, so the snapshot pointer differs even when the signature does not —
+// which also kept the group-offset const-skip from ever being able to skip. The four emulated slots (uav, srv, args,
+// offsets) are written by the draw loop itself and are never replayed from a snapshot. `offKnown` is cleared only
+// when the signature is actually re-set, because a new signature starts with undefined arguments.
+static void ApplyComputeFor(List* self, EmuPso* e, ID3D12RootSignature*& curRs, const BindState*& curSnap,
+                           const BindState& to) {
+    bool all = curRs != e->computeRs;
+    if (all) CL_ORIG(t_clSetComputeRootSignature, Hk_ClSetComputeRootSignature)(self, e->computeRs);
+    for (UINT i = 0; i < to.args.size(); i++) {
+        if ((int)i == e->emuUav || (int)i == e->emuSrv || (int)i == e->emuArgs || (int)i == e->emuOff) continue;
+        const RootArg& a = to.args[i];
+        if (a.kind == RootArg::None) continue;
+        if (all || !curSnap || i >= curSnap->args.size() || !SameArg(curSnap->args[i], a)) SetComputeArg(self, i, a);
     }
+    curRs = e->computeRs;
+    curSnap = &to;
 }
 
 static void RestoreAfterEmu(List* self, ClState* s) {
@@ -1671,7 +2182,7 @@ static void RestoreAfterEmu(List* self, ClState* s) {
         CL_ORIG(t_clIASetPrimitiveTopology, Hk_ClIASetPrimitiveTopology)(self, s->topo);
 }
 
-static std::atomic<uint64_t> g_skippedDispatchMesh{0}, g_skippedIndirect{0}, g_emulatedIndirect{0}, g_emulatedDirect{0};
+static std::atomic<uint64_t> g_emulatedIndirect{0}, g_emulatedDirect{0};
 
 static bool EmuReady(List* self, ClState* s, EmuPso* e) {
     if (!e || !EmuInit(self)) return false;
@@ -1794,15 +2305,27 @@ static void WatchArgs(ClState* s, EmuPso* e, const char* path, UINT64 n) {
             snprintf(buf, sizeof buf, " %u:UNSET", i);
             bad++;
         } else if (a->kind == RootArg::Consts) {
-            snprintf(buf, sizeof buf, " %u:C[%zu]", i, a->consts.size());
+            // The values, not just the count: a crash at address 0 in the first draw is decided by what the
+            // constants hold, and the count said nothing about that.
+            snprintf(buf, sizeof buf, " %u:C[%zu]=", i, a->consts.size());
+            line += buf;
+            for (size_t k = 0; k < a->consts.size() && k < 10; k++) {
+                snprintf(buf, sizeof buf, "%08x%s", a->consts[k], k + 1 < a->consts.size() ? "," : "");
+                line += buf;
+            }
+            bool allZero = true;
+            for (UINT v : a->consts) allZero &= (v == 0);
+            if (a->consts.empty() || allZero) bad++;
+            continue;
         } else {
             snprintf(buf, sizeof buf, " %u:%s=%llx", i, kind[a->kind], (unsigned long long)a->value);
             if (!a->value) bad++;
         }
         line += buf;
     }
-    Log("WATCH %s ms=%s ps=%s rs=%p n=%llu params=%u zero_or_unset=%d:%s", path, e->ms.c_str(), e->ps.c_str(),
-        (void*)e->rs, (unsigned long long)n, np, bad, line.c_str());
+    Log("WATCH %s ms=%s ps=%s rs=%p n=%llu params=%u prims=%u groups=%u emu(uav %d srv %d args %d off %d) "
+        "zero_or_unset=%d:%s", path, e->ms.c_str(), e->ps.c_str(), (void*)e->rs, (unsigned long long)n, np,
+        e->maxPrims, e->maxGroups, e->emuUav, e->emuSrv, e->emuArgs, e->emuOff, bad, line.c_str());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1819,6 +2342,36 @@ static thread_local bool tls_inFlush = false;
 constexpr UINT kBatchMax = 256;
 static SlotTab t_clGen[96];
 static std::atomic<uint64_t> g_flushes{0}, g_batchedDraws{0}, g_flushBySlot[96];
+static std::atomic<uint64_t> g_qpcFlush{0}, g_qpcRecord{0};  // CPU time in FlushBatch / holding draws (QPC ticks)
+// A batch that fills up mid-loop flushes inside the recording window, so those flush ticks land in the hold
+// measurement too; they are counted apart here or the host can never tell which half to attack.
+static std::atomic<uint64_t> g_qpcNested{0};
+// Per-call cost inside FlushBatch (MESHEMU_PROF_CALLS=1): which of the ~4 D3D12 calls per draw carries the
+// 3.3 us decides whether merging them into one ExecuteIndirect is worth a shader ABI change at all.
+static bool g_profCalls = false;
+static std::atomic<uint64_t> g_pcUav{0}, g_pcSrv{0}, g_pcCn{0}, g_pcDispatch{0}, g_pcEi{0}, g_pcIb{0}, g_pcDraw{0},
+    g_pcGfxSrv{0}, g_pcGfxCn{0};
+// The calls above only account for ~1.1 us of the reported 3.5 us/draw, so the phases between them are measured too:
+// the indirect arg-clamp pass (3 root sets + a dispatch per indirect draw), the barrier sets, the snapshot replay
+// (ApplyGfx), the PSO switches and the restore at the end.
+static std::atomic<uint64_t> g_pcClampCn{0}, g_pcClampSrv{0}, g_pcClampUav{0}, g_pcClampDispatch{0}, g_pcStates{0},
+    g_pcApplyGfx{0}, g_pcRestore{0}, g_pcPso{0}, g_nApplyGfx{0}, g_nSetPso{0}, g_pcBindCs{0};
+
+template <typename F>
+static inline void Timed(std::atomic<uint64_t>& acc, F&& fn) {
+    if (!g_profCalls) {
+        fn();
+        return;
+    }
+    uint64_t q = Qpc();
+    fn();
+    acc.fetch_add(Qpc() - q, std::memory_order_relaxed);
+}
+static inline uint64_t Qpc() {
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return (uint64_t)t.QuadPart;
+}
 
 static bool SameArg(const RootArg& a, const RootArg& b) {
     return a.kind == b.kind && a.value == b.value && a.consts == b.consts;
@@ -1849,6 +2402,22 @@ static void ApplyGfx(List* self, const BindState* from, const BindState& to) {
         if (a.kind == RootArg::None) continue;
         if (all || i >= from->args.size() || !SameArg(from->args[i], a)) SetGfxArg(self, i, a);
     }
+}
+
+// The snapshot of the app's graphics arguments for a draw being held (shared with the previous draw if unchanged).
+static UINT TakeSnap(ClState* s) {
+    if (s->nSnaps && s->snapVer == s->gfxVer) return s->nSnaps - 1;
+    if (s->snaps.size() <= s->nSnaps) s->snaps.emplace_back();
+    BindState& d = s->snaps[s->nSnaps];
+    d.rs = s->gfx.rs;
+    d.args.resize(s->gfx.args.size());
+    for (size_t i = 0; i < s->gfx.args.size(); i++) {  // element-wise: keeps the consts vectors' capacity
+        d.args[i].kind = s->gfx.args[i].kind;
+        d.args[i].value = s->gfx.args[i].value;
+        d.args[i].consts.assign(s->gfx.args[i].consts.begin(), s->gfx.args[i].consts.end());
+    }
+    s->snapVer = s->gfxVer;
+    return s->nSnaps++;
 }
 
 static bool Overlaps(const ClState* s, UINT64 a, UINT64 len) {
@@ -1902,6 +2471,7 @@ static void FlushBatch(List* self, ClState* s, int why) {
     if (s->batch.empty()) return;
     bool outer = tls_inFlush;
     tls_inFlush = true;
+    uint64_t qpc0 = Qpc();
     g_flushes.fetch_add(1, std::memory_order_relaxed);
     g_batchedDraws.fetch_add(s->batch.size(), std::memory_order_relaxed);
     if (why >= 0 && why < 96) g_flushBySlot[why].fetch_add(1, std::memory_order_relaxed);
@@ -1924,73 +2494,133 @@ static void FlushBatch(List* self, ClState* s, int why) {
         }
         SetPso(self, g_emu.clampPso);
         CL_ORIG(t_clSetComputeRootSignature, Hk_ClSetComputeRootSignature)(self, g_emu.clampRs);
+        auto clCn = (decltype(&Hk_CSetC1))OrigFor(t_clSetRoot[2], self);
+        auto clSrv = (decltype(&Hk_CSetSrv))OrigFor(t_clSetRoot[8], self);
+        auto clUav = (decltype(&Hk_CSetUav))OrigFor(t_clSetRoot[10], self);
+        auto clDispatch = (DispatchFn)ClVt(self, kClDispatch);
         for (auto& it : s->batch) {
             if (!it.indirect) continue;
-            ((decltype(&Hk_CSetC1))OrigFor(t_clSetRoot[2], self))(self, 0, it.cap, 0);
-            ((decltype(&Hk_CSetSrv))OrigFor(t_clSetRoot[8], self))(self, 1, it.src);
-            ((decltype(&Hk_CSetUav))OrigFor(t_clSetRoot[10], self))(self, 2, g_emu.argsVA + it.argsOff);
-            ((DispatchFn)ClVt(self, kClDispatch))(self, 1, 1, 1);
+            Timed(g_pcClampCn, [&] { clCn(self, 0, it.cap, 0); });
+            Timed(g_pcClampSrv, [&] { clSrv(self, 1, it.src); });
+            Timed(g_pcClampUav, [&] { clUav(self, 2, g_emu.argsVA + it.argsOff); });
+            Timed(g_pcClampDispatch, [&] { clDispatch(self, 1, 1, 1); });
         }
         D3D12_RESOURCE_BARRIER b = Transition(g_emu.args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kArgsRead);
         Barriers(self, 1, &b);
         s->argsState = kArgsRead;
         ProfMark(self, prof, 3);
     }
-    ToStates(self, s, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    Timed(g_pcStates, [&] { ToStates(self, s, D3D12_RESOURCE_STATE_UNORDERED_ACCESS); });
     ID3D12PipelineState* curCs = nullptr;
+    // Bind a compute root signature only when it or its snapshot changes (the graphics loop below has always
+    // skipped ApplyGfx the same way). Re-setting the same signature keeps its arguments, so the per-draw UAV /
+    // SRV / constants written every iteration stay valid; re-binding cost ~20 calls per draw otherwise.
+    ID3D12RootSignature* curCsRs = nullptr;
+    const BindState* curCsSnap = nullptr;
+    // The group-offset constants are (0,0,0) for every draw that is not split into chunks, which is most of them.
+    // The root argument keeps its value, so a repeat of the same triple needs no call at all; a rebind of the
+    // compute signature can overwrite it, so `offKnown` drops on every rebind.
+    bool offKnown = false;
+    UINT lastOff[3] = {~0u, ~0u, ~0u};
+    // The originals are looked up once per flush: OrigFor is an atomic load plus, on a mixed vtable, a shared lock,
+    // and it was being redone for every root argument of every draw.
+    auto csUav = (decltype(&Hk_CSetUav))OrigFor(t_clSetRoot[10], self);
+    auto csSrv = (decltype(&Hk_CSetSrv))OrigFor(t_clSetRoot[8], self);
+    auto csCn = (decltype(&Hk_CSetCN))OrigFor(t_clSetRoot[4], self);
     for (auto& it : s->batch) {
         EmuPso* e = it.e;
-        if (e->cs != curCs) SetPso(self, curCs = e->cs);
-        BindAsCompute(self, e->computeRs, it.gfx);
-        ((decltype(&Hk_CSetUav))OrigFor(t_clSetRoot[10], self))(self, e->emuUav, g_emu.scratchVA + it.base);
-        ((decltype(&Hk_CSetSrv))OrigFor(t_clSetRoot[8], self))(self, e->emuArgs, it.dims);
-        ((decltype(&Hk_CSetCN))OrigFor(t_clSetRoot[4], self))(self, e->emuOff, kEmuOffDwords, it.o, 0);
+        if (e->cs != curCs) {
+            Timed(g_pcPso, [&] { SetPso(self, curCs = e->cs); });
+            g_nSetPso.fetch_add(1, std::memory_order_relaxed);
+        }
+        const BindState& cs = s->snaps[it.snap];
+        bool rsChanged = curCsRs != e->computeRs;
+        if (rsChanged || &cs != curCsSnap) {
+            Timed(g_pcBindCs, [&] { ApplyComputeFor(self, e, curCsRs, curCsSnap, cs); });
+            if (rsChanged) offKnown = false;
+        }
+        Timed(g_pcUav, [&] { csUav(self, e->emuUav, g_emu.scratchVA + it.base); });
+        Timed(g_pcSrv, [&] { csSrv(self, e->emuArgs, it.dims); });
+        if (!offKnown || lastOff[0] != it.o[0] || lastOff[1] != it.o[1] || lastOff[2] != it.o[2]) {
+            Timed(g_pcCn, [&] { csCn(self, e->emuOff, kEmuOffDwords, it.o, 0); });
+            lastOff[0] = it.o[0];
+            lastOff[1] = it.o[1];
+            lastOff[2] = it.o[2];
+            offKnown = true;
+        }
         if (it.indirect)
-            ei(self, g_emu.dispatchSig, 1, g_emu.args, it.argsOff, nullptr, 0);
+            Timed(g_pcEi, [&] { ei(self, g_emu.dispatchSig, 1, g_emu.args, it.argsOff, nullptr, 0); });
         else
-            ((DispatchFn)ClVt(self, kClDispatch))(self, it.n[0], it.n[1], it.n[2]);
+            Timed(g_pcDispatch, [&] { ((DispatchFn)ClVt(self, kClDispatch))(self, it.n[0], it.n[1], it.n[2]); });
     }
     ProfMark(self, prof, 1);
 
-    ToStates(self, s, kScratchRead);
+    Timed(g_pcStates, [&] { ToStates(self, s, kScratchRead); });
     CL_ORIG(t_clIASetPrimitiveTopology, Hk_ClIASetPrimitiveTopology)(self, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     const BindState* bound = &s->gfx;
     ID3D12PipelineState* curGfx = nullptr;
     using StencilFn = void(STDMETHODCALLTYPE*)(List*, UINT);
     bool stencilKnown = s->hasStencil;
     UINT stencilNow = s->stencil;
+    auto stencilFn = (StencilFn)OrigFor(t_clOMSetStencilRef, self);
+    auto ibFn = (decltype(&Hk_ClIASetIndexBuffer))OrigFor(t_clIASetIndexBuffer, self);
+    auto gSrv = (decltype(&Hk_GSetSrv))OrigFor(t_clSetRoot[9], self);
+    auto gCn = (decltype(&Hk_GSetCN))OrigFor(t_clSetRoot[5], self);
+    // Same const-skip as the compute loop, on the graphics slot: the offsets stay (0,0,0) for a run of draws, and
+    // an ApplyGfx or a PSO rebind can overwrite the argument, so the memo drops whenever either happens.
+    bool gOffKnown = false;
+    UINT gLastOff[3] = {~0u, ~0u, ~0u};
     for (auto& it : s->batch) {
         EmuPso* e = it.e;
-        ApplyGfx(self, bound, it.gfx);
-        bound = &it.gfx;
+        const BindState& g = s->snaps[it.snap];
+        if (&g != bound) {
+            Timed(g_pcApplyGfx, [&] { ApplyGfx(self, bound, g); });
+            g_nApplyGfx.fetch_add(1, std::memory_order_relaxed);
+            gOffKnown = false;
+        }
+        bound = &g;
         if (it.hasStencil && (!stencilKnown || stencilNow != it.stencil)) {
-            ((StencilFn)OrigFor(t_clOMSetStencilRef, self))(self, it.stencil);
+            stencilFn(self, it.stencil);
             stencilKnown = true;
             stencilNow = it.stencil;
         }
-        if (e->gfx != curGfx) SetPso(self, curGfx = e->gfx);
+        if (e->gfx != curGfx) {
+            Timed(g_pcPso, [&] { SetPso(self, curGfx = e->gfx); });
+            g_nSetPso.fetch_add(1, std::memory_order_relaxed);
+            gOffKnown = false;
+        }
         D3D12_GPU_VIRTUAL_ADDRESS va = g_emu.scratchVA + it.base;
         D3D12_INDEX_BUFFER_VIEW ibv = {va, e->idxRegion, DXGI_FORMAT_R32_UINT};
-        CL_ORIG(t_clIASetIndexBuffer, Hk_ClIASetIndexBuffer)(self, &ibv);
-        ((decltype(&Hk_GSetSrv))OrigFor(t_clSetRoot[9], self))(self, e->emuSrv, va);
-        ((decltype(&Hk_GSetSrv))OrigFor(t_clSetRoot[9], self))(self, e->emuArgs, it.dims);
-        ((decltype(&Hk_GSetCN))OrigFor(t_clSetRoot[5], self))(self, e->emuOff, kEmuOffDwords, it.o, 0);
+        Timed(g_pcIb, [&] { ibFn(self, &ibv); });
+        Timed(g_pcGfxSrv, [&] { gSrv(self, e->emuSrv, va); });
+        Timed(g_pcGfxSrv, [&] { gSrv(self, e->emuArgs, it.dims); });
+        if (!gOffKnown || gLastOff[0] != it.o[0] || gLastOff[1] != it.o[1] || gLastOff[2] != it.o[2]) {
+            Timed(g_pcGfxCn, [&] { gCn(self, e->emuOff, kEmuOffDwords, it.o, 0); });
+            gLastOff[0] = it.o[0];
+            gLastOff[1] = it.o[1];
+            gLastOff[2] = it.o[2];
+            gOffKnown = true;
+        }
         if (it.indirect) {
             // The cs wrote the DrawIndexed arguments at base + kDrawArgs; the cut record is the count (x == 0: none).
-            ei(self, g_emu.drawIndexedSig, 1, g_emu.scratch, it.base + kDrawArgs, g_emu.args, it.argsOff);
+            Timed(g_pcEi, [&] { ei(self, g_emu.drawIndexedSig, 1, g_emu.scratch, it.base + kDrawArgs, g_emu.args, it.argsOff); });
         } else {
             UINT draw = it.n[0] * it.n[1] * it.n[2] * e->maxPrims * 3;
-            ((DrawIdxFn)ClVt(self, kClDrawIndexedInstanced))(self, draw, 1, 0, 0, 0);
+            Timed(g_pcDraw, [&] { ((DrawIdxFn)ClVt(self, kClDrawIndexedInstanced))(self, draw, 1, 0, 0, 0); });
         }
     }
     ProfMark(self, prof, 2);
-    ApplyGfx(self, bound, s->gfx);
+    Timed(g_pcApplyGfx, [&] { ApplyGfx(self, bound, s->gfx); });
+    g_nApplyGfx.fetch_add(1, std::memory_order_relaxed);
     if (s->hasStencil && (!stencilKnown || stencilNow != s->stencil)) ((StencilFn)OrigFor(t_clOMSetStencilRef, self))(self, s->stencil);
-    RestoreAfterEmu(self, s);
+    Timed(g_pcRestore, [&] { RestoreAfterEmu(self, s); });
     s->batch.clear();
     s->used.clear();
     s->nextBase = 0;
+    s->nSnaps = 0;
+    s->snapVer = 0;
 
+    g_qpcFlush.fetch_add(Qpc() - qpc0, std::memory_order_relaxed);
     uint64_t f = g_flushes.load(std::memory_order_relaxed);
     if ((f & 0x3fff) == 0) {
         std::vector<std::pair<uint64_t, int>> top;
@@ -1999,8 +2629,24 @@ static void FlushBatch(List* self, ClState* s, int why) {
         std::sort(top.rbegin(), top.rend());
         std::string t;
         for (size_t i = 0; i < top.size() && i < 8; i++) t += " " + std::to_string(top[i].second) + ":" + std::to_string(top[i].first);
-        Log("batch: %llu flushes, %llu draws, avg %.2f draws/flush; flushed by slot (slot:count)%s", (unsigned long long)f,
-            (unsigned long long)g_batchedDraws.load(), double(g_batchedDraws.load()) / f, t.c_str());
+        LARGE_INTEGER fq;
+        QueryPerformanceFrequency(&fq);
+        double us = 1e6 / double(fq.QuadPart), nd = double(g_batchedDraws.load());
+        Log("batch: %llu flushes, %llu draws, avg %.2f draws/flush; cpu per draw: hold %.2f us, flush %.2f us; "
+            "flushed by slot (slot:count)%s", (unsigned long long)f, (unsigned long long)g_batchedDraws.load(),
+            nd / f, (g_qpcRecord.load() - g_qpcNested.load()) * us / nd, g_qpcFlush.load() * us / nd, t.c_str());
+        if (g_profCalls)
+            Log("calls us/draw: uav %.2f srv %.2f cn %.2f dispatch %.2f ei %.2f ib %.2f gfxSrv %.2f gfxCn %.2f draw %.2f",
+                g_pcUav.load() * us / nd, g_pcSrv.load() * us / nd, g_pcCn.load() * us / nd,
+                g_pcDispatch.load() * us / nd, g_pcEi.load() * us / nd, g_pcIb.load() * us / nd,
+                g_pcGfxSrv.load() * us / nd, g_pcGfxCn.load() * us / nd, g_pcDraw.load() * us / nd);
+        if (g_profCalls)
+            Log("phases us/draw: clamp cn %.2f srv %.2f uav %.2f dispatch %.2f | states %.2f applyGfx %.2f (%.2f/flush) "
+                "restore %.2f pso %.2f (%.2f/flush) bindCs %.2f",
+                g_pcClampCn.load() * us / nd, g_pcClampSrv.load() * us / nd, g_pcClampUav.load() * us / nd,
+                g_pcClampDispatch.load() * us / nd, g_pcStates.load() * us / nd, g_pcApplyGfx.load() * us / nd,
+                double(g_nApplyGfx.load()) / f, g_pcRestore.load() * us / nd, g_pcPso.load() * us / nd,
+                double(g_nSetPso.load()) / f, g_pcBindCs.load() * us / nd);
     }
     tls_inFlush = outer;
 }
@@ -2013,6 +2659,7 @@ static void FlushIfPending(List* self, int why) {
 
 // Called by every thunk before the original method runs.
 extern "C" void* ThunkPre(void* self, int slot) {
+    Beat();
     if (!tls_inFlush) {
         ClState* s = Cl(self);
         if (!s->batch.empty()) FlushBatch((List*)self, s, slot);
@@ -2022,9 +2669,10 @@ extern "C" void* ThunkPre(void* self, int slot) {
 extern "C" void* thunk_tbl[96];
 
 static void STDMETHODCALLTYPE Hk_ClDispatchMesh(List* self, UINT x, UINT y, UINT z) {
+    Beat();
     ClState* s = Cl(self);
     s->trace(79);
-    EmuPso* e = FindEmu(s->pso);
+    EmuPso* e = s->emu;
     if (g_skipAll || !EmuReady(self, s, e)) {
         s->skipped++;
         s->trace(203);
@@ -2059,6 +2707,7 @@ static void STDMETHODCALLTYPE Hk_ClDispatchMesh(List* self, UINT x, UINT y, UINT
               cx, cy, cz);
     }
     if (g_batch && g_batchDirect && e->vtxGroupBytes) {
+        uint64_t q0 = Qpc();
         for (UINT oz = 0; oz < z; oz += cz)
             for (UINT oy = 0; oy < y; oy += cy)
                 for (UINT ox = 0; ox < x; ox += cx) {
@@ -2072,7 +2721,11 @@ static void STDMETHODCALLTYPE Hk_ClDispatchMesh(List* self, UINT x, UINT y, UINT
                     it.o[2] = oz;
                     UINT64 g = (UINT64)it.n[0] * it.n[1] * it.n[2];
                     if (s->batch.size() >= kBatchMax || !AllocBase(s, e, g, it.base)) {
-                        FlushBatch(self, s, 200);
+                        {
+                            uint64_t qf = Qpc();
+                            FlushBatch(self, s, 200);
+                            g_qpcNested.fetch_add(Qpc() - qf, std::memory_order_relaxed);
+                        }
                         if (!AllocBase(s, e, g, it.base)) it.base = 0;  // alone in the batch: base 0 always fits
                     }
                     UINT slot = g_emu.uploadHead.fetch_add(1) % kUploadSlots;
@@ -2081,11 +2734,12 @@ static void STDMETHODCALLTYPE Hk_ClDispatchMesh(List* self, UINT x, UINT y, UINT
                     dims[1] = it.n[1];
                     dims[2] = it.n[2];
                     it.dims = g_emu.upload->GetGPUVirtualAddress() + slot * 16;
-                    it.gfx = s->gfx;
+                    it.snap = TakeSnap(s);
                     it.hasStencil = s->hasStencil;
                     it.stencil = s->stencil;
                     s->batch.push_back(std::move(it));
                 }
+        g_qpcRecord.fetch_add(Qpc() - q0, std::memory_order_relaxed);
         return;
     }
     FlushIfPending(self, 201);
@@ -2145,6 +2799,7 @@ static void EmulateIndirect(List* self, ClState* s, EmuPso* e, UINT argStride, U
     if (g_batch && g_batchIndirect && g_emu.clampPso && e->vtxGroupBytes) {
         // Held like direct draws; the group count is only on the GPU, so each gets room for `cap` groups and a cut
         // copy of its record (clampargs.hlsl) drives both its cs and its draw.
+        uint64_t q0 = Qpc();
         UINT64 per = (UINT64)e->idxGroupBytes + e->vtxGroupBytes;
         UINT cap = (UINT)(std::min)((UINT64)e->maxGroups, (std::max)((UINT64)64, kItemBudget / per));
         for (UINT k = 0; k < maxCount; k++) {
@@ -2155,16 +2810,21 @@ static void EmulateIndirect(List* self, ClState* s, EmuPso* e, UINT argStride, U
             it.cap = cap;
             it.src = argsVA + (UINT64)k * argStride;
             if (s->batch.size() >= kBatchMax || !AllocBase(s, e, cap, it.base)) {
-                FlushBatch(self, s, 202);
+                {
+                    uint64_t qf = Qpc();
+                    FlushBatch(self, s, 202);
+                    g_qpcNested.fetch_add(Qpc() - qf, std::memory_order_relaxed);
+                }
                 if (!AllocBase(s, e, cap, it.base)) it.base = 0;
             }
             it.argsOff = (UINT64)(g_emu.argsHead.fetch_add(1) % kArgsSlots) * 16;
             it.dims = g_emu.argsVA + it.argsOff;
-            it.gfx = s->gfx;
+            it.snap = TakeSnap(s);
             it.hasStencil = s->hasStencil;
             it.stencil = s->stencil;
             s->batch.push_back(std::move(it));
         }
+        g_qpcRecord.fetch_add(Qpc() - q0, std::memory_order_relaxed);
         return;
     }
     FlushIfPending(self, 59);
@@ -2216,7 +2876,8 @@ static void STDMETHODCALLTYPE Hk_ClExecuteIndirect(List* self, ID3D12CommandSign
         return;
     }
     ClState* s = Cl(self);
-    EmuPso* e = FindEmu(s->pso);
+    Beat();
+    EmuPso* e = s->emu;
     if (count) LOG_N(10, "ExecuteIndirect(DispatchMesh) with a count buffer is not supported; skipped");
     if (!g_skipAll && stride && maxCount && maxCount <= 64 && !count && EmuReady(self, s, e)) {
         if (InList(g_skipPs, e->ps)) {
@@ -2473,6 +3134,8 @@ static void Init(HMODULE self) {
     CreateDirectoryW((dir + L"cache").c_str(), nullptr);
     g_log = _wfsopen((dir + L"meshemu.log").c_str(), L"w", _SH_DENYWR);
 
+    // MESHEMU_NEXT_D3D12: chain to another d3d12 proxy (e.g. OpenShaderBridge's shim, which then loads the
+    // system one) instead of the system d3d12.dll.
     wchar_t sys[MAX_PATH], next[MAX_PATH] = {};
     GetSystemDirectoryW(sys, MAX_PATH);
     std::wstring realPath = std::wstring(sys) + L"\\d3d12.dll";
@@ -2493,6 +3156,10 @@ static void Init(HMODULE self) {
     if (GetEnvironmentVariableA("MESHEMU_WATCH_PS", list, sizeof list) < sizeof list) g_watchPs = list;
     list[0] = 0;
     if (GetEnvironmentVariableA("MESHEMU_SKIP_PS", list, sizeof list) < sizeof list) g_skipPs = list;
+    wchar_t sb[8] = {};
+    // Async is opt-in (MESHEMU_ASYNC_BUILD=1): skipping draws until their pipeline is ready hung the GPU
+    // (0x887A0006) at the same point twice, ~1m40 into play; LARP itself waits for its pipelines instead.
+    g_syncBuild = !(GetEnvironmentVariableW(L"MESHEMU_ASYNC_BUILD", sb, 8) && sb[0] == L'1');
     wchar_t bat[8] = {};
     g_batch = GetEnvironmentVariableW(L"MESHEMU_BATCH", bat, 8) && bat[0] >= L'1' && bat[0] <= L'3';
     g_batchDirect = bat[0] != L'3';
@@ -2504,9 +3171,19 @@ static void Init(HMODULE self) {
     }
     wchar_t nogs[8] = {};
     g_noBaryGs = GetEnvironmentVariableW(L"MESHEMU_NO_BARY_GS", nogs, 8) && nogs[0] == L'1';
+    wchar_t profc[8] = {};
+    g_profCalls = GetEnvironmentVariableW(L"MESHEMU_PROF_CALLS", profc, 8) && profc[0] == L'1';
+    wchar_t noblob[8] = {};
+    g_noPsoBlob = GetEnvironmentVariableW(L"MESHEMU_NO_PSO_BLOB", noblob, 8) && noblob[0] == L'1';
+    wchar_t hit[16] = {};
+    if (GetEnvironmentVariableW(L"MESHEMU_HITCH_MS", hit, 16)) {
+        int v = _wtoi(hit);
+        if (v >= 16 && v <= 5000) g_hitchMs = (ULONGLONG)v;
+    }
     Log("meshemu loaded (T1 instrumented build + bary GS), real d3d12 at %p; MESHEMU_SKIP=%d WATCH_PS=%s SKIP_PS=%s "
-        "NO_BARY_GS=%d BATCH=%d (direct %d, indirect %d)", g_real, (int)g_skipAll, g_watchPs.c_str(), g_skipPs.c_str(),
-        (int)g_noBaryGs, (int)g_batch, (int)g_batchDirect, (int)g_batchIndirect);
+        "NO_BARY_GS=%d BATCH=%d (direct %d, indirect %d) SYNC_BUILD=%d HITCH_MS=%llu", g_real, (int)g_skipAll,
+        g_watchPs.c_str(), g_skipPs.c_str(), (int)g_noBaryGs, (int)g_batch, (int)g_batchDirect, (int)g_batchIndirect,
+        (int)g_syncBuild, (unsigned long long)g_hitchMs);
 }
 
 BOOL WINAPI DllMain(HMODULE mod, DWORD reason, LPVOID) {

@@ -42,3 +42,14 @@ Only the idea was used; no code from that project is included.
 ## Windows SDK / Direct3D 12
 
 The proxy is built against the Windows SDK headers and forwards to the system `d3d12.dll`.
+
+## meshemu (upstream proxy) and the two compiled headers
+
+`proxy/nullvs.h` holds 2,668 bytes of the upstream meshemu proxy's placeholder vertex shader, cut from its
+`d3d12.dll` (the same block `tools/extract-nullvs.py` rebuilds from a copy you own). `proxy/clampargs.h` is
+our own `clampargs.hlsl` compiled with dxc; `tools/mkheader.py` regenerates it. Both are compiled bytecode
+rather than source, which is why they are listed here rather than under GPL-3.0-or-later with the rest.
+
+`tools/aav_ids.txt` lists digests of the title's own shader containers (used to decide which pixel shaders
+carry `dx.op.attributeAtVertex`). They are digests, not code or assets. The proxy tries a shader anyway when
+its id is not listed, and a later release should read the barycentrics flag instead and ship no digests.

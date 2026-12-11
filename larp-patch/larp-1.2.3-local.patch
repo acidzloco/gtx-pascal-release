@@ -1,8 +1,259 @@
+diff --git a/crates/larp-gpu/src/ambient.rs b/crates/larp-gpu/src/ambient.rs
+index ee9e996..6fa28dc 100644
+--- a/crates/larp-gpu/src/ambient.rs
++++ b/crates/larp-gpu/src/ambient.rs
+@@ -66,12 +66,60 @@ static DEBUG_RADIANCE: LazyLock<bool> = LazyLock::new(|| {
+         .unwrap_or(false)
+ });
+ 
++/// `LARP_AMBIENT_ESTIMATE=<gain>`: take the floor from the frame instead of from one number.
++///
++/// The constant floor cannot serve two exposures. At midnight the resolved light is ~0.02 everywhere, so
++/// a floor of 4.0 lifts the whole night to about a hundred times moonlight, and once the title's
++/// auto-exposure ramps for a mostly black sky the lift blooms (measured: a seaplane and shoreline trees
++/// glowing white at midnight, while the same floor left a forest frame almost black because that frame's
++/// exposure never ramped). Scaling the floor by what the frame's own surfaces send out follows the hour
++/// by itself: dark scenes get a small floor, sunlit ones the full one.
++///
++/// The source is the radiance the resolve writes (dword 192, bound as the same texture the resolve reads
++/// back at (1, 16)): a local mean of it, times this gain, is the floor for that pixel, capped at `level`.
++static ESTIMATE: LazyLock<f32> = LazyLock::new(|| {
++    std::env::var("LARP_AMBIENT_ESTIMATE")
++        .ok()
++        .and_then(|v| v.trim().parse::<f32>().ok())
++        .filter(|g| g.is_finite() && *g > 0.0)
++        .map(|g| g.min(64.0))
++        .unwrap_or(0.0)
++});
++
++/// `LARP_AMBIENT_ESTIMATE_FLOOR=<share of level>` (default 0.25): the least the estimate may raise a
++/// pixel to, as a share of `level`. Without it a frame whose surfaces send out almost nothing (night
++/// foreground, water, a dark room) gets a floor of almost nothing and is crushed to solid black, which is
++/// physically honest and looks like a cut-out.
++static ESTIMATE_FLOOR: LazyLock<f32> = LazyLock::new(|| {
++    std::env::var("LARP_AMBIENT_ESTIMATE_FLOOR")
++        .ok()
++        .and_then(|v| v.trim().parse::<f32>().ok())
++        .filter(|f| f.is_finite() && *f >= 0.0)
++        .map(|f| f.min(1.0))
++        .unwrap_or(0.25)
++});
++
++/// `LARP_AMBIENT_MOST=<multiple of the floor>` (default 2.5): the most light a pixel may carry, as a
++/// multiple of its floor. The title's probe resolve leaves, indoors and at night, blocks of what its
++/// probes' memory happened to hold — sparse noisy garbage far brighter than the scene around it. This
++/// shader used to return early for anything at or above the floor, so every one of those pixels passed
++/// through untouched and read as golden glitter on a matte surface. Clamping the top is what removes
++/// them; deVIant's stand-in does the same, for the same reason.
++static MOST: LazyLock<f32> = LazyLock::new(|| {
++    std::env::var("LARP_AMBIENT_MOST")
++        .ok()
++        .and_then(|v| v.trim().parse::<f32>().ok())
++        .filter(|m| m.is_finite() && *m > 1.0)
++        .map(|m| m.min(16.0))
++        .unwrap_or(2.5)
++});
++
+ /// Its program, which reads the light the title's resolve writes: R9G9B9E5 packed in a uint, the
+ /// same packing deVIant's stand-in uses.
+ const SOURCE: &str = r#"
+ RWTexture2D<uint> light : register(u0);
+ Texture2D<float4> radiance : register(t0);
+-cbuffer P : register(b0) { float level; uint width; uint height; float reach; uint mode; };
++cbuffer P : register(b0) { float level; uint width; uint height; float reach; uint mode; float estimate; float floor_share; float most; };
+ 
+ float3 unpack(uint v) {
+     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
+@@ -89,20 +137,57 @@ uint pack(float3 c) {
+ [numthreads(8, 8, 1)]
+ void main(uint3 at : SV_DispatchThreadID) {
+     if (at.x >= width || at.y >= height) return;
+-    if (mode != 0) {
++    if (mode == 1) {
+         // What the radiance source holds, at `level` as exposure: a frame of this shows whether it
+         // carries the room's emitters at all.
+         float3 r = radiance.Load(int3(at.xy, 0)).rgb;
+         light[at.xy] = pack(r * level);
+         return;
+     }
++    float fl = level;
++    if (mode == 2) {
++        // The floor for this pixel follows the light the frame's visible surfaces send out, averaged over a
++        // wide patch rather than at the pixel itself. Measured with four taps four texels apart, a shadow
++        // kept its own dark radiance as its floor and stayed black next to sunlit ground, which reads as
++        // "the sun is on but the shadows are painted black". Nine taps a cell apart (~32 texels) let a
++        // shadow inherit the light of the ground beside it, which is what a gather would do.
++        int2 p = int2(at.xy);
++        int2 hi = int2(int(width) - 1, int(height) - 1);
++        float3 r = 0.0;
++        // Inner ring: a cell apart, so one lamp is not every pixel's floor.
++        [unroll] for (int dy = -1; dy <= 1; ++dy) {
++            [unroll] for (int dx = -1; dx <= 1; ++dx) {
++                r += radiance.Load(int3(min(p + int2(dx, dy) * 32, hi), 0)).rgb;
++            }
++        }
++        // Outer ring: four taps four cells out. A nine-tap ring only looked 64 px away, while the lit windows
++        // and headlights that should reach a dark foreground are 200-400 px from it, so every inner tap landed
++        // on dark asphalt and the mean was zero. These carry some of that light in.
++        r += radiance.Load(int3(min(p + int2(128, 0), hi), 0)).rgb;
++        r += radiance.Load(int3(min(p + int2(-128, 0), hi), 0)).rgb;
++        r += radiance.Load(int3(min(p + int2(0, 128), hi), 0)).rgb;
++        r += radiance.Load(int3(min(p + int2(0, -128), hi), 0)).rgb;
++        r *= (1.0 / 13.0);
++        float mean = dot(r, float3(0.2126, 0.7152, 0.0722));
++        fl = min(level, max(estimate * mean, level * floor_share));
++    }
+     float3 c = unpack(light[at.xy]);
+     float l = dot(c, float3(0.2126, 0.7152, 0.0722));
+-    if (l >= level) return;
+-    float gap = level - l;
++    // First the top: whatever the probes left that is far brighter than this pixel's floor is not light the
++    // frame carries, it is what their memory held, and left alone it reads as glitter on a matte surface.
++    float top = max(fl * most, 1e-6);
++    if (l > top) {
++        c *= top / l;
++        l = top;
++    }
++    if (l >= fl) {
++        light[at.xy] = pack(clamp(c, 0.0, 65000.0));
++        return;
++    }
++    float gap = fl - l;
+     // Highlight protection: a surface already near the floor is left mostly alone, so sunlit faces
+     // and mid-bright walls keep their contrast instead of being pushed to the floor too.
+-    float mh = 1.0 - smoothstep(level * 0.35, level, l);
++    float mh = 1.0 - smoothstep(fl * 0.35, fl, l);
+     // The added light takes the surface's own colour where there is colour to take, and a slightly
+     // warm white where there is none (a wall at 0 must still be lifted — dividing by its own
+     // luminance would return black and leave the room dark).
+@@ -150,7 +235,7 @@ impl Pass {
+             D3D12_ROOT_PARAMETER {
+                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                 Anonymous: D3D12_ROOT_PARAMETER_0 {
+-                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 5 },
++                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 8 },
+                 },
+                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+             },
+@@ -271,7 +356,15 @@ pub(crate) fn record(
+         cpu.ptr += usize::try_from(u64::from(pass.step) * u64::from(at)).unwrap_or(0);
+         gpu.ptr += u64::from(pass.step) * u64::from(at);
+     }
+-    let mode = if *DEBUG_RADIANCE && radiance.is_some() { 1 } else { 0 };
++    // 0: the constant floor, 1: dump the radiance source, 2: the floor taken from the frame. The estimate
++    // needs the radiance texture, so it falls back to the constant when the resolve did not bind one.
++    let mode = if radiance.is_some() && *ESTIMATE > 0.0 {
++        2
++    } else if *DEBUG_RADIANCE && radiance.is_some() {
++        1
++    } else {
++        0
++    };
+     // The light's own format is packed, not a UAV format: the view is the same bytes as R32_UINT,
+     // which is how the resolve's code holds it.
+     let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+@@ -289,7 +382,16 @@ pub(crate) fn record(
+             Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 0, ResourceMinLODClamp: 0.0 },
+         },
+     };
+-    let constants: [u32; 5] = [level.to_bits(), width, height, (*REACH).to_bits(), mode];
++    let constants: [u32; 8] = [
++        level.to_bits(),
++        width,
++        height,
++        (*REACH).to_bits(),
++        mode,
++        (*ESTIMATE).to_bits(),
++        (*ESTIMATE_FLOOR).to_bits(),
++        (*MOST).to_bits(),
++    ];
+     // SAFETY: an open list, the light live (the title's, and the list holds it), our heap, root
+     // signature and program live as long as the process; five constants of the root's five.
+     unsafe {
+@@ -307,7 +409,7 @@ pub(crate) fn record(
+         list.list.SetDescriptorHeaps(&[Some(pass.heap.clone())]);
+         list.list.SetComputeRootSignature(&pass.root);
+         list.list.SetPipelineState(&pass.pso);
+-        list.list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
++        list.list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+         list.list.SetComputeRootDescriptorTable(1, gpu);
+         // The marker must be the command immediately before the dispatch for device-removed data to
+         // name it: anything recorded between them (a barrier, a set) is what the note attaches to.
+@@ -317,7 +419,14 @@ pub(crate) fn record(
+         list.list.ResourceBarrier(&[barrier]);
+     }
+     SAID.call_once(|| {
+-        tracing::info!(level, width, height, "ambient: the resolved light is raised (a stand-in, the card traces no rays)");
++        tracing::info!(
++            level,
++            width,
++            height,
++            mode,
++            estimate = *ESTIMATE,
++            "ambient: the resolved light is raised (a stand-in, the card traces no rays)"
++        );
+     });
+     true
+ }
 diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
-index 0c6caf4..09bacf3 100644
+index 0c6caf4..f8f1aaf 100644
 --- a/crates/larp-gpu/src/draw.rs
 +++ b/crates/larp-gpu/src/draw.rs
-@@ -6666,6 +6666,7 @@ impl State {
+@@ -4053,6 +4053,37 @@ impl State {
+         SAID.call_once(|| tracing::info!(dword, width, height, first = dword == LIGHT, "ambient: the light's view is bound"));
+     }
+ 
++    /// Clamps the screen-space reflections the title resolved, at the view its own program writes: root
++    /// slot 1, dword 128 of the *reflection* program's table (measured: a UAV there, while the same dword
++    /// in the resolve's table is a read-only BC3 view). Without it, single-pixel headlight hits sit as
++    /// white dots on car paint and the pixels it never wrote sit as black holes between them.
++    fn clamp_reflection(&mut self, list: &HostList) {
++        static SAID: std::sync::Once = std::sync::Once::new();
++        const REFLECTION: u64 = 128;
++        let Some(Root::Table(table)) = self.roots_ref(true).get(1) else {
++            SAID.call_once(|| tracing::info!("reflection: the program binds no table in slot 1"));
++            return;
++        };
++        let Some(crate::descriptor::View::Unordered(resource, _, _)) =
++            crate::descriptor::view(table + REFLECTION * 4)
++        else {
++            SAID.call_once(|| tracing::info!("reflection: (1, 128) is not an unordered view"));
++            return;
++        };
++        let r = resource as crate::object::This;
++        let (width, height) = crate::resource::size(r);
++        if width == 0 || height == 0 || width > 8192 || height > 8192 {
++            return;
++        }
++        let Some(buffer) = crate::resource::host_resource(r) else { return };
++        let Some(host) = crate::host::host() else { return };
++        if crate::reflection::record(list, &host.device, buffer, width, height) {
++            // Our own root signature, pipeline and heap are on the list now: the title's next dispatch has
++            // to set its own again.
++            self.after_foreign(list);
++        }
++    }
++
+     /// Runs a dispatch on the host. `threads`: x, y and z count threads
+     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
+     /// thread groups.
+@@ -4146,6 +4177,15 @@ impl State {
+             }
+             self.raise_light(list);
+         }
++        // The reflection resolve: its own buffer, its own program. Same reason as the light above — the
++        // card traces no rays, so what it could not find is a hole, and what it did find is a firefly.
++        if crate::reflection::on()
++            && p.stages
++                .first()
++                .is_some_and(|s| crate::pipeline::light_role(&s.shader.container) == Some("reflection"))
++        {
++            self.clamp_reflection(list);
++        }
+         #[cfg(feature = "diagnostics")]
+         crate::passrec::after(list, recorded);
+         #[cfg(feature = "diagnostics")]
+@@ -6666,6 +6706,7 @@ impl State {
          (kind, stride, max): (u32, u32, u32),
          arguments: u64,
          count: Option<u64>,
@@ -10,7 +261,7 @@ index 0c6caf4..09bacf3 100644
      ) -> bool {
          // Skip before the argument clamp can mutate the indirect buffer.
          if crate::pipeline::is_skipped(self.pipeline as This) {
-@@ -6680,6 +6681,19 @@ impl State {
+@@ -6680,6 +6721,19 @@ impl State {
          const INDEXED: u32 = 1;
          const DISPATCH: u32 = 2;
          const MESH: u32 = 10;
@@ -30,7 +281,7 @@ index 0c6caf4..09bacf3 100644
          // (done: nothing of it exists)
          if kind != DISPATCH && self.masked_out() {
              return true;
-@@ -6841,6 +6855,17 @@ impl State {
+@@ -6841,6 +6895,17 @@ impl State {
          );
          #[cfg(feature = "diagnostics")]
          let cells = if kind == DISPATCH { None } else { self.cells_before(list) };
@@ -294,6 +545,18 @@ index 0dae8ed..3b97347 100644
 +    }
 +    out
 +}
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 3fa47b9..4d24e49 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -20,6 +20,7 @@ pub mod framewaits;
+ #[cfg(feature = "aftermath")]
+ mod aftermath;
+ pub(crate) mod ambient;
++pub(crate) mod reflection;
+ mod allocators;
+ mod askwhy;
+ mod texheap;
 diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
 index 0cdc75b..6bed814 100644
 --- a/crates/larp-gpu/src/list.rs
@@ -522,3 +785,251 @@ index 5f65ad9..cd01cf2 100644
 +        assert_eq!(release_com(gate), 0);
 +    }
  }
+diff --git a/crates/larp-gpu/src/reflection.rs b/crates/larp-gpu/src/reflection.rs
+new file mode 100644
+index 0000000..59b60ad
+--- /dev/null
++++ b/crates/larp-gpu/src/reflection.rs
+@@ -0,0 +1,242 @@
++//! The screen-space reflections the card cannot trace, kept from sparkling.
++//!
++//! `CS_ResolveScreenSpace` (the title's "reflection" light program) writes its result into an uncompressed
++//! UAV at root slot 1, dword 128. Measured on this rig: inside the *resolve* program dword 128 is a
++//! BC3_TYPELESS view (read only, and compressed formats have no UAV), but inside the *reflection* program
++//! the same dword is `kind=Uav slot=1 table_dword=128` — the same index in a different table. So this
++//! buffer can be written without touching the shader cache.
++//!
++//! Without a ray-tracing structure, the reflection resolve leaves two visible faults on Pascal:
++//!
++//! - single-pixel fireflies: one pixel carries a headlight or a glass glint at many times the brightness
++//!   of everything beside it, and at night that reads as a scattering of white/cyan dots on car paint,
++//!   wet asphalt and hair;
++//! - holes: pixels the resolve never wrote stay at zero, so sparse hits sit in a grid of black gaps,
++//!   which reads as a checkerboard of dots.
++//!
++//! This pass caps each pixel against its own 3x3 neighbourhood and fills the holes from that
++//! neighbourhood. `LARP_AMBIENT_REFLECTION=<gain>` (unset or 0: off) is the cap, as a multiple of the
++//! neighbourhood's luminance; `LARP_AMBIENT_REFLECTION_FILL=1` turns the hole fill off.
++
++use std::sync::{LazyLock, OnceLock};
++
++use windows::Win32::Foundation::E_FAIL;
++use windows::Win32::Graphics::Direct3D::ID3DBlob;
++use windows::Win32::Graphics::Direct3D12::*;
++
++/// How far above its neighbourhood a pixel may sit before it is brought down (`0`: the pass is off).
++static GAIN: LazyLock<f32> = LazyLock::new(|| {
++    std::env::var("LARP_AMBIENT_REFLECTION")
++        .ok()
++        .and_then(|v| v.trim().parse::<f32>().ok())
++        .filter(|g| g.is_finite() && *g > 0.0)
++        .map(|g| g.min(64.0))
++        .unwrap_or(0.0)
++});
++
++/// Whether a pixel that carries nothing takes its neighbours' average (`LARP_AMBIENT_REFLECTION_FILL=0`
++/// keeps the holes).
++static FILL: LazyLock<bool> = LazyLock::new(|| {
++    std::env::var("LARP_AMBIENT_REFLECTION_FILL")
++        .map(|v| !(v.trim() == "0" || v.trim().eq_ignore_ascii_case("off")))
++        .unwrap_or(true)
++});
++
++pub(crate) fn on() -> bool {
++    *GAIN > 0.0
++}
++
++const BLOCK: u32 = 8;
++const SLOTS: u32 = 8;
++
++const SOURCE: &str = r#"
++RWTexture2D<float4> refl : register(u0);
++cbuffer P : register(b0) { uint width; uint height; float gain; uint fill; };
++static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
++
++[numthreads(8, 8, 1)]
++void main(uint3 at : SV_DispatchThreadID) {
++    if (at.x >= width || at.y >= height) return;
++    int2 p = int2(at.xy);
++    int2 hi = int2(int(width) - 1, int(height) - 1);
++    float4 self = refl[p];
++    float sl = dot(self.rgb, LUMA);
++    float3 sum = 0.0;
++    float3 lit = 0.0;
++    int litCount = 0;
++    [unroll] for (int dy = -1; dy <= 1; ++dy) {
++        [unroll] for (int dx = -1; dx <= 1; ++dx) {
++            if (dx == 0 && dy == 0) continue;
++            float3 v = refl[min(max(p + int2(dx, dy), int2(0, 0)), hi)].rgb;
++            sum += v;
++            if (dot(v, LUMA) > 1e-5) {
++                lit += v;
++                litCount++;
++            }
++        }
++    }
++    float3 mean = sum * (1.0 / 8.0);
++    float ml = max(dot(mean, LUMA), 1e-5);
++    float3 outC = self.rgb;
++    if (fill != 0 && sl <= 1e-5 && litCount > 0) {
++        // A hole: the resolve never wrote this pixel. Take what its neighbours hold.
++        outC = lit / float(litCount);
++    } else if (sl > ml * gain) {
++        // A firefly: one pixel far above the light around it. Bring it down to that light.
++        outC = self.rgb * (ml * gain / sl);
++    }
++    if (any(isnan(outC)) || any(isinf(outC))) return;
++    refl[p] = float4(outC, self.a);
++}
++"#;
++
++struct Pass {
++    root: ID3D12RootSignature,
++    pso: ID3D12PipelineState,
++    heap: ID3D12DescriptorHeap,
++    cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
++    gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
++    step: u32,
++}
++
++impl Pass {
++    fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
++        let range = [D3D12_DESCRIPTOR_RANGE {
++            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
++            NumDescriptors: 1,
++            BaseShaderRegister: 0,
++            RegisterSpace: 0,
++            OffsetInDescriptorsFromTableStart: 0,
++        }];
++        let mut parameters = [
++            D3D12_ROOT_PARAMETER {
++                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
++                Anonymous: D3D12_ROOT_PARAMETER_0 {
++                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 4 },
++                },
++                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++            },
++            D3D12_ROOT_PARAMETER {
++                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
++                Anonymous: D3D12_ROOT_PARAMETER_0 {
++                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
++                        NumDescriptorRanges: 1,
++                        pDescriptorRanges: range.as_ptr(),
++                    },
++                },
++                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++            },
++        ];
++        let desc = D3D12_ROOT_SIGNATURE_DESC {
++            NumParameters: parameters.len() as u32,
++            pParameters: parameters.as_mut_ptr(),
++            NumStaticSamplers: 0,
++            pStaticSamplers: std::ptr::null(),
++            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
++        };
++        // SAFETY: the description points at the arrays above, live for the call.
++        let root = unsafe {
++            let mut blob: Option<ID3DBlob> = None;
++            let mut error: Option<ID3DBlob> = None;
++            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, Some(&mut error)).map_err(
++                |e| {
++                    tracing::warn!(error = %e, "reflection: its root signature");
++                    e
++                },
++            )?;
++            let blob = blob.ok_or_else(|| windows::core::Error::new(E_FAIL, "no root signature"))?;
++            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
++            device.CreateRootSignature(0, bytes)?
++        };
++        let code = crate::host::compile(SOURCE, windows::core::s!("main"), windows::core::s!("cs_5_1"))
++            .map_err(|e| {
++                tracing::warn!(error = %e, "reflection: its program");
++                e
++            })?;
++        // SAFETY: the description points at the live code and root signature through the call.
++        let pso = unsafe {
++            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
++                pRootSignature: std::mem::transmute_copy(&root),
++                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
++                ..Default::default()
++            })?
++        };
++        // SAFETY: a fresh heap of one slot per ring entry.
++        let (heap, cpu, gpu, step) = unsafe {
++            let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
++                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
++                NumDescriptors: SLOTS,
++                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
++                NodeMask: 0,
++            })?;
++            (
++                heap.clone(),
++                heap.GetCPUDescriptorHandleForHeapStart(),
++                heap.GetGPUDescriptorHandleForHeapStart(),
++                device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
++            )
++        };
++        Ok(Pass { root, pso, heap, cpu, gpu, step })
++    }
++}
++
++fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
++    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
++    PASS.get_or_init(|| Pass::new(device).map_err(|e| tracing::warn!(error = %e, "reflection: no pass")).ok())
++        .as_ref()
++}
++
++/// Clamps the reflection buffer's fireflies and fills its holes. `format` is the resource's own, which is
++/// what its UAV must carry: a compressed format would have refused the view long before this point.
++pub(crate) fn record(
++    list: &crate::host::HostList,
++    device: &ID3D12Device,
++    reflection: &ID3D12Resource,
++    width: u32,
++    height: u32,
++) -> bool {
++    static SAID: std::sync::Once = std::sync::Once::new();
++    static TURN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++    let Some(pass) = pass(device) else { return false };
++    let turn = TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    let at = turn % SLOTS;
++    let mut cpu = pass.cpu;
++    let mut gpu = pass.gpu;
++    // SAFETY: handles of the heap the pass owns, offset by a slot the ring has turned past.
++    unsafe {
++        cpu.ptr += usize::try_from(u64::from(pass.step) * u64::from(at)).unwrap_or(0);
++        gpu.ptr += u64::from(pass.step) * u64::from(at);
++    }
++    let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
++        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(0),
++        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
++        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
++            Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
++        },
++    };
++    let constants: [u32; 4] = [width, height, (*GAIN).to_bits(), u32::from(*FILL)];
++    // SAFETY: an open list, the buffer live (the title's, and the list holds it), our heap, root signature
++    // and program live as long as the process; four constants of the root's four.
++    unsafe {
++        device.CreateUnorderedAccessView(reflection, None, Some(&view), cpu);
++        list.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
++            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
++            ..Default::default()
++        }]);
++        list.list.SetDescriptorHeaps(&[Some(pass.heap.clone())]);
++        list.list.SetComputeRootSignature(&pass.root);
++        list.list.SetPipelineState(&pass.pso);
++        list.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
++        list.list.SetComputeRootDescriptorTable(1, gpu);
++        list.note_program(|| "larp ambient: clamp the reflections".to_owned());
++        list.list.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
++        list.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
++            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
++            ..Default::default()
++        }]);
++    }
++    SAID.call_once(|| {
++        tracing::info!(width, height, gain = *GAIN, fill = *FILL, "reflection: fireflies clamped, holes filled");
++    });
++    true
++}
