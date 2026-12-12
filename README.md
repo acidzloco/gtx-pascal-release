@@ -90,6 +90,16 @@ Emulation is ~48 % of GPU time; the run is CPU-bound. Expect roughly: 1080 Ti 14
   many times its 3x3 neighbours' mean a pixel may be, so higher is looser — 2 first, 3-4 if the cloud
   reflection looks soft, lower only if the dots survive. The matte-surface version of the same artefact is
   what `LARP_AMBIENT_MOST` clamps.
+- **The ambient stand-in is a constant floor on this build (`-Estimate 0`, the default since 12-12).**
+  The 13-tap estimate it replaced copied bright objects into dark walls (ghost copies on walls, light
+  streaks across characters) once `LARP_RT_MISS` changed what the light buffer holds. With the constant
+  floor those copies are gone and shaded surfaces keep their detail: at one spot, pixels below luma 8 fell
+  from 42.67% to 3.79% and mean luma rose 59.7 -> 84.4, while an already-good scene moved only
+  2.15% -> 1.73% (that pair is the control). **Night is not tested on this setting**: a constant floor at
+  midnight is the configuration that previously made planes and trees glow while the sky went black.
+  `-Estimate 1.2` restores the old behaviour.
+- **No 3 x 60 min run yet on this configuration.** The 63 min 50 s record above was taken before the
+  ambient default changed.
 
 ## Not included (deliberately)
 
@@ -106,15 +116,24 @@ repository either.
 - `larp-patch/larp-1.2.3-local.patch` — the modifications our `larp.exe` carries, as a diff
   against upstream v1.2.3. Apply with `git apply`, build with `RUSTUP_TOOLCHAIN=1.98.1 cargo
   build --release -p larp`.
+- `larp-patch/larp-1.2.3-rtmiss.patch` — the `LARP_RT_MISS` port (`crates/larp-shader` and
+  `crates/larp-gpu/src/shader_replace.rs`), kept separate because it changes the translation cache key:
+  applying it re-translates the whole pipeline set once (~90 000 pipelines).
 
 ## License
 
 GPL-3.0 (see [`LICENSE`](LICENSE)), inherited from the FF7:Rebirth Mesh-Shaderless patch this
 proxy is forked from. Third-party notices in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
-and `proxy/dxc-licenses/`. LARP is GPL-3.0 and is not distributed here.
+and `proxy/dxc-licenses/`. LARP is GPL-3.0 and is not distributed here; the two patches under `larp-patch/` are our
+modifications to it and carry the same license.
 
 ## Credits
 
 - meshemu proxy base: FF7:Rebirth Mesh-Shaderless patch by JamieTheAnything and contributors
 - LARP: the layer, the shader emitter, and the console-shader translation
+- `LARP_RT_MISS` — every substituted ray query misses, so a card without DXR tier 1.1 accepts the program
+  instead of dropping it: ported from cicicitroen's
+  [pascal-gtx10](https://github.com/cicicitroen/pascal-gtx10) (GPL-3.0). The water fix is that author's
+  design; this project ported it to LARP 1.2.3, added the `LARP_RT_MISS` switch, and took the
+  measurements.
 - The GS, batching, root-signature work and the measurements: this project

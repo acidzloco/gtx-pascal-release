@@ -86,6 +86,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\run-gtx.ps1
   先试 2，云影变软就升到 3-4，只有点还在才往下降。
   同样问题出现在哑光表面时，由 `LARP_AMBIENT_MOST` 负责压制。
 
+- **本版本的氛围补光是固定下限（`-Estimate 0`，12-12 起的默认值）。** 它取代的 13 点采样估计在
+  `LARP_RT_MISS` 改变光照缓冲区内容之后，会把亮物体复制到暗墙上（墙上的鬼影复制、角色身上的光带）。
+  改成固定下限后这些复制消失，背光面保留细节：同一地点，亮度低于 8 的像素从 42.67% 降到 3.79%，
+  平均亮度从 59.7 升到 84.4；而本来就正常的水面场景只从 2.15% 变到 1.73%（作为对照）。
+  **夜间尚未在此设置下测试**：固定下限在午夜正是此前让飞机和树木发亮、天空变黑的配置。
+  `-Estimate 1.2` 可恢复旧行为。
+- **此配置尚未做 3 x 60 分钟稳定性测试。** 上面 63 分 50 秒的记录是在氛围默认值改变之前测的。
+
 ## 不包含（故意的）
 
 游戏文件、获取途径、由游戏生成的着色器缓存（`meshemu/cache`、任何 `.dxil`）、LARP 二进制。
@@ -99,15 +107,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\run-gtx.ps1
   （`cargo build --release -p larp-bary-gs`）。
 - `larp-patch/larp-1.2.3-local.patch` — 我们 `larp.exe` 里带的改动，针对上游 v1.2.3 的 diff。
   `git apply` 后用 `RUSTUP_TOOLCHAIN=1.98.1 cargo build --release -p larp` 构建。
+- `larp-patch/larp-1.2.3-rtmiss.patch` — `LARP_RT_MISS` 的移植（`crates/larp-shader` 与
+  `crates/larp-gpu/src/shader_replace.rs`），单独成文件，因为它会改变翻译缓存键：应用后需要重新翻译
+  全部管线一次（约 90 000 条）。
 
 ## 许可
 
 GPL-3.0（见 [`LICENSE`](LICENSE)），继承自本代理所 fork 的 FF7:Rebirth Mesh-Shaderless 补丁。
 第三方声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 与 `proxy/dxc-licenses/`。
-LARP 为 GPL-3.0，本仓库不分发 LARP。
+LARP 为 GPL-3.0，本仓库不分发 LARP；`larp-patch/` 下的两个补丁是我们对它的改动，采用同一许可。
 
 ## 致谢
 
 - meshemu 代理基础：FF7:Rebirth Mesh-Shaderless 补丁（JamieTheAnything 与贡献者）
 - LARP：层本身、着色器发射器、主机着色器翻译
+- `LARP_RT_MISS` —— 让被替换的每条光线查询都 miss，使不支持 DXR tier 1.1 的显卡也能接受该程序：
+  移植自 cicicitroen 的 [pascal-gtx10](https://github.com/cicicitroen/pascal-gtx10)（GPL-3.0）。
+  水面修复是原作者的设计；本项目将其移植到 LARP 1.2.3，加入 `LARP_RT_MISS` 开关并完成测量。
 - GS、批处理、根签名修复与全部测量：本项目

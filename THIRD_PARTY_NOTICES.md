@@ -53,3 +53,23 @@ rather than source, which is why they are listed here rather than under GPL-3.0-
 `tools/aav_ids.txt` lists digests of the title's own shader containers (used to decide which pixel shaders
 carry `dx.op.attributeAtVertex`). They are digests, not code or assets. The proxy tries a shader anyway when
 its id is not listed, and a later release should read the barycentrics flag instead and ship no digests.
+
+## LARP (larpcity/larp)
+
+The modifications in `larp-patch/` are changes to [LARP](https://github.com/larpcity/larp), licensed
+under GPL-3.0. They are published as source diffs against its v1.2.3 release, so the complete
+corresponding source of a patched build is upstream v1.2.3 plus these patches. No LARP binary and no
+game data are distributed here.
+
+`larp-patch/` 下的改动是对 [LARP](https://github.com/larpcity/larp)（GPL-3.0）的修改，以针对 v1.2.3
+的源码 diff 形式发布；因此打过补丁的构建所对应的完整源码 = 上游 v1.2.3 + 这些补丁。
+
+## pascal-gtx10 (cicicitroen)
+
+`LARP_RT_MISS` — making every substituted ray-query site miss so a card without DXR tier 1.1 accepts the
+program — is ported from [cicicitroen/pascal-gtx10](https://github.com/cicicitroen/pascal-gtx10), which is
+GPL-3.0. The idea and the translator change are that author's; the port here re-applies it to LARP 1.2.3,
+adds the switch to `SWITCHES`, and passes query-carrying replacements over under it.
+
+`LARP_RT_MISS`（让被替换的光线查询点一律 miss，使不支持 DXR tier 1.1 的显卡也能接受该程序）移植自
+[cicicitroen/pascal-gtx10](https://github.com/cicicitroen/pascal-gtx10)（GPL-3.0）。
