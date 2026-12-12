@@ -39,6 +39,10 @@ compute + vertex shader 工作，然后补上 Pascal 硬件缺少的那一步：
 
 ## 安装
 
+> **AMD RDNA 3/4（RX 7000 / 9000）用户请勿使用本包。** 这些显卡原生支持网格着色器与 DXR tier 1.1，
+> 本包中的代理与 `LARP_RT_MISS` 只会拖慢画面与性能。请改用 [`docs/SOP-AMD.md`](docs/SOP-AMD.md)
+> 与 `launcher/run-amd.ps1`。
+
 简版：先备份 `Larp\bin\larp.exe` 和 `Larp\bin\d3d12.dll`，把本包的 `Larp\` 覆盖到安装目录，
 以**管理员**身份设置一次着色器堆：
 
