@@ -23,7 +23,7 @@ that needs a barycentric GS) is not proven closed — see [Known issues](#known-
   "TEX LAYOUT" device removals seen on Pascal; not yet proven by a crash-free 60 min run on this build.
 - **The phone screen is readable** (cicicitroen's fix for one program).
 - **`-Dred` works now** (an env-variable ordering bug kept it off), but it costs 3-4x fps: crash hunts only.
-- Run on a GTX 1080 Ti: 28+ min, 0 device removals, ~20 fps median.
+- Run on a GTX 1080 Ti: 36 min, 0 device removals, 15-20 fps in scenes (median 16.4 in game).
 
 This repository contains **no game data**. You need your own copy of the game and a working
 LARP v1.2.3 install.

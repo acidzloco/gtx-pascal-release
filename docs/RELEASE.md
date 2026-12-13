@@ -10,17 +10,27 @@ Preset changes from v3: `LARP_AMBIENT_GLOBAL = 4` (ambient mode 4: floor = min(l
 radiance over a 16x16 grid, taps capped), `LARP_AMBIENT_ESTIMATE_FLOOR = 0.008` (`-Floor`), gamma 15 in
 `settings.ini` (no env var; F10 -> Picture). DRED stays off: measured 22.5 -> 5.5 fps median with it on.
 
-Measured on the GTX 1080 Ti (run 2026-12-13 19:19, `-Global 4`, gamma 15): 28+ min, 0 device removals,
-0 errors other than the known `larp_gpu::regions` notes, 19.8 fps median. Night prologue: no white frames
-(p10 1.7 / p50 13.5 / p95 40 on the in-game night). Earlier the same day, mode 0 (constant floor) gave a
-continuous run of white frames (p10 > 200) in the same cutscene.
+Measured on the GTX 1080 Ti (run 2026-12-13 19:19, `-Global 4`, gamma 15): 36 min, 0 device removals,
+0 errors other than the known `larp_gpu::regions` notes. Frame rate from the log's per-second lines (423
+samples): 15-20 fps in scenes (in-game only: p25 14.2, median 16.4, p75 20.0); all samples median 17.7, of which
+23% are the 30 fps menu cap.
+
+Night prologue, recorded clip, 96 frames at 1 per 5 s, crop 1658x830+24,52 (the cutscene letterbox removed),
+luma percentiles per frame, median over frames: p10 19 / p50 33 / p95 141. One frame of 96 has p10 > 150: the
+game's own white dissolve into the "nine months ago" flashback. The same cutscene on mode 0 (constant floor),
+earlier the same day: a continuous run of white frames (p10 > 200).
 
 Not yet proven: a 60 min run on this exact build, and that the sampler guard closes Xid 13 (it did not fire
 in 28 min, so this run is no evidence either way).
 
 ---
 
-# Release state — v2, 2026-12-11
+# SUPERSEDED — v2 release state (2026-12-11), kept for history
+
+Everything below describes v2 and no longer matches the shipped files: the hashes, the preset
+(`ESTIMATE = 1.2`, no `GLOBAL`, no `RT_MISS`), the 13-tap estimate and its open items. v4 is above.
+
+## Release state — v2, 2026-12-11
 
 What is in the package, and where each number came from. Every sha below was read off the disk this
 session, not quoted from a chat.
