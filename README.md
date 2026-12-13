@@ -4,10 +4,26 @@ A drop-in `d3d12.dll` that lets a Pascal GPU (GTX 1060 / 1070 / 1080 / 1080 Ti �
 shaders, DXR tier 1.0) run a current console title that draws all of its geometry with mesh
 shaders, through [LARP](https://github.com/larpcity/larp) on Windows.
 
-Built and measured on a GTX 1080 Ti. **Status: experimental.** The game runs, and the longest run on
-record is 63 min 50 s (night → flight → day, 0 device removals). The two crash families measured on
+Built and measured on a GTX 1080 Ti. **Status: experimental.** The game runs. The longest runs on
+record: 111 min of heavy chaos on 12-13 (a v4 precursor build) and 63 min 50 s on v2 (night → flight → day),
+both with 0 device removals. The two crash families measured on
 12-10/12-11 are closed by the proxy lowering `attributeAtVertex`; the general class (any mesh pair
 that needs a barycentric GS) is not proven closed — see [Known issues](#known-issues).
+
+## What's new in v4 (2026-12-13)
+
+- **Night looks like night.** The ambient floor now follows the frame (`-Global 4`, the new default): the
+  night prologue no longer turns white, and night streets keep dark shade with street lamps and headlights
+  standing out. The old constant floor (`-Global 0`) lifted everything to one brightness at night: flat,
+  "cartoon", and a white flash in cutscenes.
+- **Set gamma to 15** (F10 -> Picture, or `gamma = 15` in `settings.ini`). Gamma 20 lifts every shadow to grey;
+  15 measured closest to an RTX card's picture of the same scenes.
+- **Stability:** a sampler record that the title leaves in a view heap now gets a null view instead of
+  `CreateSampler` there (ported from LARP 1.2.6rc1 / ReVIctory). That write is a suspect for the Xid 13
+  "TEX LAYOUT" device removals seen on Pascal; not yet proven by a crash-free 60 min run on this build.
+- **The phone screen is readable** (cicicitroen's fix for one program).
+- **`-Dred` works now** (an env-variable ordering bug kept it off), but it costs 3-4x fps: crash hunts only.
+- Run on a GTX 1080 Ti: 28+ min, 0 device removals, ~20 fps median.
 
 This repository contains **no game data**. You need your own copy of the game and a working
 LARP v1.2.3 install.
@@ -94,14 +110,26 @@ Emulation is ~48 % of GPU time; the run is CPU-bound. Expect roughly: 1080 Ti 14
   many times its 3x3 neighbours' mean a pixel may be, so higher is looser — 2 first, 3-4 if the cloud
   reflection looks soft, lower only if the dots survive. The matte-surface version of the same artefact is
   what `LARP_AMBIENT_MOST` clamps.
-- **The ambient stand-in is a constant floor on this build (`-Estimate 0`, the default since 12-12).**
+- **After a crash, restart the PC before playing again.** On 12-13 four crashes followed each other, each sooner
+  than the last, with no reboot in between; after a reboot, runs of 111 min were clean. Send the run's folder
+  `Larp\logs\gtx-<time>` and your GPU model.
+- **Known v4 limitations (no hardware ray tracing):**
+  - Eyes in dim interiors have no catch-light, and glossy surfaces indoors (glass, picture frames) reflect the sky
+    instead of the room: every ray query misses (`LARP_RT_MISS`).
+  - At night, the arms/hands of the player character can show small coloured squares (probe leftovers that the
+    low night floor no longer hides). Being investigated; `-Most 1.5` may reduce it.
+  - The floor follows the whole frame, so the same wall can get a little brighter when the camera turns toward
+    lights. A steadier version is being tested.
+  - Ghosting on fast motion comes from the low frame rate plus TAA. Frame generation needs an upscaler, and
+    FSR on a 1080 Ti measured lower fps, so it stays off.
+- **v3 note: the ambient stand-in was a constant floor (`-Estimate 0`, the default since 12-12).**
   The 13-tap estimate it replaced copied bright objects into dark walls (ghost copies on walls, light
   streaks across characters) once `LARP_RT_MISS` changed what the light buffer holds. With the constant
   floor those copies are gone and shaded surfaces keep their detail: at one spot, pixels below luma 8 fell
   from 42.67% to 3.79% and mean luma rose 59.7 -> 84.4, while an already-good scene moved only
-  2.15% -> 1.73% (that pair is the control). **Night is not tested on this setting**: a constant floor at
-  midnight is the configuration that previously made planes and trees glow while the sky went black.
-  `-Estimate 1.2` restores the old behaviour.
+  2.15% -> 1.73% (that pair is the control). At night that constant floor made planes and trees glow
+  and the night prologue turn white, which is what v4's `-Global 4` fixes. `-Estimate 1.2` restores the
+  older behaviour.
 - **No 3 x 60 min run yet on this configuration.** The 63 min 50 s record above was taken before the
   ambient default changed.
 
@@ -123,12 +151,17 @@ repository either.
 - `larp-patch/larp-1.2.3-rtmiss.patch` — the `LARP_RT_MISS` port (`crates/larp-shader` and
   `crates/larp-gpu/src/shader_replace.rs`), kept separate because it changes the translation cache key:
   applying it re-translates the whole pipeline set once (~90 000 pipelines).
+- `larp-patch/larp-1.2.3-v4.patch` — v4 on top of the two above (ambient mode 4, the sampler guard, the phone
+  screen fix, the reflection clamp on indirect dispatches). Apply all three, one command each, in
+  this order: `git apply larp-1.2.3-local.patch`, then `git apply larp-1.2.3-rtmiss.patch`, then
+  `git apply larp-1.2.3-v4.patch` (one `git apply` with all three fails: v4 builds on the other two). The phone fix re-translates
+  only that one program.
 
 ## License
 
 GPL-3.0 (see [`LICENSE`](LICENSE)), inherited from the FF7:Rebirth Mesh-Shaderless patch this
 proxy is forked from. Third-party notices in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
-and `proxy/dxc-licenses/`. LARP is GPL-3.0 and is not distributed here; the two patches under `larp-patch/` are our
+and `proxy/dxc-licenses/`. LARP is GPL-3.0 and is not distributed here; the three patches under `larp-patch/` are our
 modifications to it and carry the same license.
 
 ## Credits
@@ -140,4 +173,7 @@ modifications to it and carry the same license.
   [pascal-gtx10](https://github.com/cicicitroen/pascal-gtx10) (GPL-3.0). The water fix is that author's
   design; this project ported it to LARP 1.2.3, added the `LARP_RT_MISS` switch, and took the
   measurements.
-- The GS, batching, root-signature work and the measurements: this project
+- The phone screen fix (program `909d7b7af414d9e0`): also cicicitroen's
+  [pascal-gtx10](https://github.com/cicicitroen/pascal-gtx10) (GPL-3.0), copied as-is.
+- The sampler-in-view-heap guard: staticman256's ReVIctory commit c8e29fa, as carried by LARP 1.2.6rc1.
+- The GS, batching, root-signature work, ambient mode 4 and the measurements: this project

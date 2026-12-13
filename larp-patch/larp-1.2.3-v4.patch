@@ -1,0 +1,444 @@
+# v4 (2026-12-13), on top of larp-1.2.3-local.patch and larp-1.2.3-rtmiss.patch. Base: larp 1.2.3.
+# Apply all three at the root of the larp-1.2.3 tree, one command each, in this order:
+#   git apply larp-1.2.3-local.patch
+#   git apply larp-1.2.3-rtmiss.patch
+#   git apply larp-1.2.3-v4.patch
+# What it adds:
+#  - ambient mode 4 (LARP_AMBIENT_GLOBAL=<gain>): one light floor per frame from the frame's mean radiance,
+#    so night scenes stay dark instead of turning white; descriptor ring 8 -> 64 slots
+#  - a sampler record left in a view heap gets a null view instead of CreateSampler there (ported from
+#    LARP 1.2.6rc1 / ReVIctory c8e29fa by staticman256): a suspect for Xid 13 'TEX LAYOUT' on Pascal
+#  - the phone screen fix for program 909d7b7af414d9e0 (by_hash/code.rs), from cicicitroen/pascal-gtx10 (GPL-3.0)
+#  - the opt-in reflection clamp (LARP_AMBIENT_REFLECTION) also runs on the indirect-dispatch path, hole fill
+#    weighted by fraction, light-role lookup cached
+
+diff --git a/crates/larp-gpu/src/ambient.rs b/crates/larp-gpu/src/ambient.rs
+index 6fa28dc..64d1928 100644
+--- a/crates/larp-gpu/src/ambient.rs
++++ b/crates/larp-gpu/src/ambient.rs
+@@ -50,7 +50,7 @@ const BLOCK: u32 = 8;
+ /// Descriptor slots in the ring: a slot's views are rewritten for a frame's dispatch, and the GPU
+ /// may still be reading a slot from a submission sent ahead. Turning the slot over only after this
+ /// many passes keeps a rewrite away from work that may still refer to it.
+-const SLOTS: u32 = 8;
++const SLOTS: u32 = 64; // was 8; 7-10 submissions run ahead (Gemini review 2026-12-13): a slot must not turn over while the GPU may read it
+ 
+ /// R32_UINT: how the light view holds its packed R9G9B9E5 (measured in the resolve's own views).
+ const LIGHT_FORMAT: DXGI_FORMAT = DXGI_FORMAT(42);
+@@ -86,6 +86,21 @@ static ESTIMATE: LazyLock<f32> = LazyLock::new(|| {
+         .unwrap_or(0.0)
+ });
+ 
++/// `LARP_AMBIENT_GLOBAL=<gain>` (off by default; wins over `LARP_AMBIENT_ESTIMATE`): the floor is
++/// `gain` times the mean radiance of the whole frame (a fixed 16x16 grid), capped at `level`, the same
++/// for every pixel. By day the mean is high and the floor is the constant level (mode 0's look); at
++/// night it falls with the frame, so distant trees stop glowing like noon (2026-12-13, Estimate 0 at
++/// night). One number per frame has no spatial shape to copy a bright object into (mode 2's ghosts).
++/// `LARP_AMBIENT_ESTIMATE_FLOOR` stays its lower bound.
++static GLOBAL: LazyLock<f32> = LazyLock::new(|| {
++    std::env::var("LARP_AMBIENT_GLOBAL")
++        .ok()
++        .and_then(|v| v.trim().parse::<f32>().ok())
++        .filter(|g| g.is_finite() && *g > 0.0)
++        .map(|g| g.min(256.0))
++        .unwrap_or(0.0)
++});
++
+ /// `LARP_AMBIENT_ESTIMATE_FLOOR=<share of level>` (default 0.25): the least the estimate may raise a
+ /// pixel to, as a share of `level`. Without it a frame whose surfaces send out almost nothing (night
+ /// foreground, water, a dark room) gets a floor of almost nothing and is crushed to solid black, which is
+@@ -99,6 +114,13 @@ static ESTIMATE_FLOOR: LazyLock<f32> = LazyLock::new(|| {
+         .unwrap_or(0.25)
+ });
+ 
++/// `LARP_AMBIENT_ESTIMATE_TRIM=1` (default off): the estimate leaves out its brightest tap, so one
++/// bright point is not copied into the taps' 13-point pattern. Off by default since 2026-12-12: on, a
++/// shaded foreground whose only lit tap was the brightest lost that light and read as too dark.
++static ESTIMATE_TRIM: LazyLock<bool> = LazyLock::new(|| {
++    std::env::var("LARP_AMBIENT_ESTIMATE_TRIM").map(|v| v.trim() == "1").unwrap_or(false)
++});
++
+ /// `LARP_AMBIENT_MOST=<multiple of the floor>` (default 2.5): the most light a pixel may carry, as a
+ /// multiple of its floor. The title's probe resolve leaves, indoors and at night, blocks of what its
+ /// probes' memory happened to hold — sparse noisy garbage far brighter than the scene around it. This
+@@ -134,8 +156,36 @@ uint pack(float3 c) {
+     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
+ }
+ 
++groupshared float g_sum[64];
++
+ [numthreads(8, 8, 1)]
+-void main(uint3 at : SV_DispatchThreadID) {
++void main(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
++    // Mode 4: one floor for the whole frame, from the mean radiance of a fixed 16x16 grid over it.
++    // Every group samples the same grid, so every pixel gets the same floor: no tap pattern for a
++    // bright object to be copied into (mode 2's jetski ghosts), but the floor still follows the hour
++    // (mode 0's constant blooms at night). `mode` is a constant, so the barriers are in uniform flow.
++    float global_mean = 0.0;
++    if (mode == 4) {
++        // One tap may say at most four times what would reach the level: a lamp, the sun's disc or
++        // the probes' garbage cannot by itself lift the night to the full floor.
++        float cap = 4.0 * level / max(estimate, 1e-3);
++        float s = 0.0;
++        [unroll] for (uint k = 0; k < 4; ++k) {
++            uint idx = gi * 4 + k;
++            uint gx = idx & 15;
++            uint gy = idx >> 4;
++            int2 q = int2((gx * 2 + 1) * width / 32, (gy * 2 + 1) * height / 32);
++            float t = dot(radiance.Load(int3(q, 0)).rgb, float3(0.2126, 0.7152, 0.0722));
++            s += isfinite(t) ? clamp(t, 0.0, cap) : 0.0;
++        }
++        g_sum[gi] = s;
++        GroupMemoryBarrierWithGroupSync();
++        [unroll] for (uint stride = 32; stride > 0; stride >>= 1) {
++            if (gi < stride) g_sum[gi] += g_sum[gi + stride];
++            GroupMemoryBarrierWithGroupSync();
++        }
++        global_mean = g_sum[0] * (1.0 / 256.0);
++    }
+     if (at.x >= width || at.y >= height) return;
+     if (mode == 1) {
+         // What the radiance source holds, at `level` as exposure: a frame of this shows whether it
+@@ -145,6 +195,36 @@ void main(uint3 at : SV_DispatchThreadID) {
+         return;
+     }
+     float fl = level;
++    if (mode == 4) {
++        fl = min(level, max(estimate * global_mean, level * floor_share));
++    }
++    if (mode == 3) {
++        // Mode 2's thirteen taps, less the brightest. One bright point (a firefly, a tail light, a lamp
++        // smaller than a cell) used to lift the floor of every pixel whose tap landed on it, so the point
++        // came back as thirteen copies in the taps' own shape: a 3x3 grid 32 texels apart and four more
++        // 128 out (measured 2026-12-12: night ground under a house, a pickup's tail lights). Dropping the
++        // brightest tap leaves a single point no say at all; light that covers two taps or more, which is
++        // what the outer ring is for, still reaches the floor.
++        int2 p = int2(at.xy);
++        int2 hi = int2(int(width) - 1, int(height) - 1);
++        int2 offs[13] = {
++            int2(-32, -32), int2(0, -32), int2(32, -32),
++            int2(-32, 0), int2(0, 0), int2(32, 0),
++            int2(-32, 32), int2(0, 32), int2(32, 32),
++            int2(128, 0), int2(-128, 0), int2(0, 128), int2(0, -128)
++        };
++        float sum = 0.0;
++        float most_tap = 0.0;
++        [unroll] for (int i = 0; i < 13; ++i) {
++            int2 q = clamp(p + offs[i], int2(0, 0), hi);
++            float t = dot(radiance.Load(int3(q, 0)).rgb, float3(0.2126, 0.7152, 0.0722));
++            t = isfinite(t) ? max(t, 0.0) : 0.0;
++            sum += t;
++            most_tap = max(most_tap, t);
++        }
++        float mean = (sum - most_tap) * (1.0 / 12.0);
++        fl = min(level, max(estimate * mean, level * floor_share));
++    }
+     if (mode == 2) {
+         // The floor for this pixel follows the light the frame's visible surfaces send out, averaged over a
+         // wide patch rather than at the pixel itself. Measured with four taps four texels apart, a shadow
+@@ -358,8 +438,12 @@ pub(crate) fn record(
+     }
+     // 0: the constant floor, 1: dump the radiance source, 2: the floor taken from the frame. The estimate
+     // needs the radiance texture, so it falls back to the constant when the resolve did not bind one.
+-    let mode = if radiance.is_some() && *ESTIMATE > 0.0 {
+-        2
++    // 4: one floor for the frame from its mean radiance (LARP_AMBIENT_GLOBAL), the estimate's gain slot
++    // carrying its gain.
++    let mode = if radiance.is_some() && *GLOBAL > 0.0 {
++        4
++    } else if radiance.is_some() && *ESTIMATE > 0.0 {
++        if *ESTIMATE_TRIM { 3 } else { 2 }
+     } else if *DEBUG_RADIANCE && radiance.is_some() {
+         1
+     } else {
+@@ -388,7 +472,7 @@ pub(crate) fn record(
+         height,
+         (*REACH).to_bits(),
+         mode,
+-        (*ESTIMATE).to_bits(),
++        (if mode == 4 { *GLOBAL } else { *ESTIMATE }).to_bits(),
+         (*ESTIMATE_FLOOR).to_bits(),
+         (*MOST).to_bits(),
+     ];
+@@ -425,6 +509,8 @@ pub(crate) fn record(
+             height,
+             mode,
+             estimate = *ESTIMATE,
++            global = *GLOBAL,
++            floor_share = *ESTIMATE_FLOOR,
+             "ambient: the resolved light is raised (a stand-in, the card traces no rays)"
+         );
+     });
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index 0ce8bc5..a651cf6 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -1452,7 +1452,13 @@ impl HostHeap {
+             crate::nullviews::clear();
+             crate::nullviews::path(crate::nullviews::PATH_LIST);
+         }
+-        let kept = make(view, self.cpu(index));
++        // A sampler's record in a view heap is never made (`sampler_in_views`):
++        // the null-view path below covers it.
++        let kept = if !self.sampler && sampler_in_views(view, "a slot made for a list") {
++            None
++        } else {
++            make(view, self.cpu(index))
++        };
+         if kept.is_none() {
+             null_for(view, self.cpu(index));
+         }
+@@ -1942,6 +1948,8 @@ impl HostHeap {
+                     (Some(_), None) => {}
+                 }
+                 event.map(|(kept, _)| (kept, 0))
++            } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
++                None
+             } else {
+                 make(&view, self.cpu(index))
+             };
+@@ -3406,6 +3414,26 @@ fn constant_bytes(size: u32) -> u32 {
+     size.min(LARGEST).next_multiple_of(256)
+ }
+ 
++/// A sampler's record in a heap of views: the title's view heap lies in
++/// its frame allocator memory, so a slot can hold a sampler record left
++/// from earlier use. D3D12 allows `CreateSampler` only in a sampler heap;
++/// written into a view heap it leaves sampler words where the card reads a
++/// texture header (on Pascal, a suspect for Xid 13 TEX LAYOUT). A sampler is
++/// never read through a view-heap slot, so give a null view there instead.
++/// Ported 2026-12-13 from LARP 1.2.6rc1 (itself from ReVIctory c8e29fa,
++/// staticman256, 2026-12-03); found by Gemini's review of our crash dossier.
++fn sampler_in_views(view: &View, place: &'static str) -> bool {
++    if !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
++        return false;
++    }
++    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++    let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
++    if seen <= 16 || seen.is_power_of_two() {
++        tracing::warn!(seen, place, "a sampler's record in a heap of views: a null view there instead");
++    }
++    true
++}
++
+ /// Makes the host descriptor for `view` at `at`: the host resource it
+ /// views, and for a raw buffer view the bytes by which it begins before
+ /// the title's view (`raw_window`; 0 for any other view), which the slot's
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index f8f1aaf..8d4df27 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -4058,6 +4058,13 @@ impl State {
+     /// in the resolve's table is a read-only BC3 view). Without it, single-pixel headlight hits sit as
+     /// white dots on car paint and the pixels it never wrote sit as black holes between them.
+     fn clamp_reflection(&mut self, list: &HostList) {
++        // Instrumentation: the three early returns below used to be silent, so "the hook never fired" and
++        // "it fired and bailed" read the same in the log. Count the fires and say why it stopped.
++        static FIRED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++        let fired = FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        if fired < 4 {
++            tracing::info!(n = fired, "reflection: hook fired");
++        }
+         static SAID: std::sync::Once = std::sync::Once::new();
+         const REFLECTION: u64 = 128;
+         let Some(Root::Table(table)) = self.roots_ref(true).get(1) else {
+@@ -4073,10 +4080,17 @@ impl State {
+         let r = resource as crate::object::This;
+         let (width, height) = crate::resource::size(r);
+         if width == 0 || height == 0 || width > 8192 || height > 8192 {
++            SAID.call_once(|| tracing::info!(width, height, "reflection: the view's size is not usable"));
+             return;
+         }
+-        let Some(buffer) = crate::resource::host_resource(r) else { return };
+-        let Some(host) = crate::host::host() else { return };
++        let Some(buffer) = crate::resource::host_resource(r) else {
++            SAID.call_once(|| tracing::info!("reflection: the view has no host resource"));
++            return;
++        };
++        let Some(host) = crate::host::host() else {
++            SAID.call_once(|| tracing::info!("reflection: no host device"));
++            return;
++        };
+         if crate::reflection::record(list, &host.device, buffer, width, height) {
+             // Our own root signature, pipeline and heap are on the list now: the title's next dispatch has
+             // to set its own again.
+@@ -6938,6 +6952,32 @@ impl State {
+         self.cells_after(list, cells);
+         #[cfg(feature = "diagnostics")]
+         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
++        // The reflection resolve does not come through `dispatch()` in this title: at the jetty, with the
++        // pass on and gain read, the hook there never fired while the resolve was clearly being recorded —
++        // it goes out as an indirect dispatch. Same buffer and same reason as the direct path, but our pass
++        // has to be recorded after the title's ExecuteIndirect, so it reads this frame's resolve.
++        if kind == DISPATCH
++            && crate::reflection::on()
++            && p.stages
++                .first()
++                .is_some_and(|s| crate::pipeline::light_role_cached(&s.shader.hash, &s.shader.container) == Some("reflection"))
++        {
++            // One run per frame: the title issues thousands of indirect dispatches, and a dispatch + barrier +
++            // state restore per call is not what the pass is for. The role lookup is memoised (see
++            // light_role_cached) because the container scan itself cost 20 -> 5 fps at the jetty (12-11 18:52).
++            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
++            static RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++            let frame = crate::frame::current();
++            if LAST.swap(frame, std::sync::atomic::Ordering::Relaxed) != frame {
++                static SAID: std::sync::Once = std::sync::Once::new();
++                SAID.call_once(|| tracing::info!("reflection: the resolve is an indirect dispatch"));
++                let n = RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
++                if n == 1 || n % 300 == 0 {
++                    tracing::info!(n, frame, "reflection: pass ran");
++                }
++                self.clamp_reflection(list);
++            }
++        }
+         if kind == DISPATCH {
+             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+         } else {
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index 13d4594..ae29173 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -152,6 +152,26 @@ pub(crate) fn light_role(container: &[u8]) -> Option<&'static str> {
+     ROLES.iter().find(|(name, _)| has(container, name)).map(|(_, role)| *role)
+ }
+ 
++/// [`light_role`] remembered by the shader's own hash. The scan walks the whole container, and the
++/// indirect-dispatch path asks this once per ExecuteIndirect — tens of thousands a second. Measured on this rig
++/// (jetty, 12-11): asking it per call cost 20 -> 5 fps, because the scan alone is hundreds of thousands of byte
++/// compares per call. The hash identifies the shader, so a cached answer cannot belong to another program.
++pub(crate) fn light_role_cached(hash: &str, container: &[u8]) -> Option<&'static str> {
++    static CACHE: std::sync::OnceLock<
++        std::sync::Mutex<std::collections::HashMap<String, Option<&'static str>>>,
++    > = std::sync::OnceLock::new();
++    let m = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
++    {
++        let g = m.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some(v) = g.get(hash) {
++            return *v;
++        }
++    }
++    let v = light_role(container);
++    m.lock().unwrap_or_else(|e| e.into_inner()).insert(hash.to_owned(), v);
++    v
++}
++
+ /// Says, once per program, which light pass it is and the resources its code reads: the light the
+ /// stand-in writes and the surfaces it reads are named by these slots, not by the container.
+ fn light_bindings(shader: &Shader, translated: &Translated) {
+diff --git a/crates/larp-gpu/src/reflection.rs b/crates/larp-gpu/src/reflection.rs
+index 59b60ad..49316d3 100644
+--- a/crates/larp-gpu/src/reflection.rs
++++ b/crates/larp-gpu/src/reflection.rs
+@@ -43,6 +43,11 @@ static FILL: LazyLock<bool> = LazyLock::new(|| {
+ });
+ 
+ pub(crate) fn on() -> bool {
++    // Said once, so a run proves the environment reached this process and how the knobs were read.
++    static SAID: std::sync::Once = std::sync::Once::new();
++    SAID.call_once(|| {
++        tracing::info!(gain = *GAIN, fill = *FILL, "reflection: clamp reads its settings");
++    });
+     *GAIN > 0.0
+ }
+ 
+@@ -79,8 +84,11 @@ void main(uint3 at : SV_DispatchThreadID) {
+     float ml = max(dot(mean, LUMA), 1e-5);
+     float3 outC = self.rgb;
+     if (fill != 0 && sl <= 1e-5 && litCount > 0) {
+-        // A hole: the resolve never wrote this pixel. Take what its neighbours hold.
+-        outC = lit / float(litCount);
++        // A hole: the resolve never wrote this pixel. Fraction-weighted, not the average of the samples that
++        // happened to be lit — averaging only the lit ones handed a hole the full brightness of a single
++        // neighbour, which smeared one sun glint into a glowing halo on the water (jetty at sunset, 12-11).
++        // Capped by the same neighbourhood ceiling as the firefly clamp so a clipped neighbour cannot bleed.
++        outC = min(lit / 8.0, ml * gain);
+     } else if (sl > ml * gain) {
+         // A firefly: one pixel far above the light around it. Bring it down to that light.
+         outC = self.rgb * (ml * gain / sl);
+diff --git a/crates/larp-shader/src/emit/by_hash/code.rs b/crates/larp-shader/src/emit/by_hash/code.rs
+index 29c5ecc..9574c05 100644
+--- a/crates/larp-shader/src/emit/by_hash/code.rs
++++ b/crates/larp-shader/src/emit/by_hash/code.rs
+@@ -750,5 +750,81 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
+             // 1d8 s_nop 0
+         ],
+     },
++    // The phone's screen, the program that draws it (909d7b7af414d9e0, PS_DeferredTextured,
++    // drawn as a mesh, after the phone's body with 68cf7088c42fc83f): its emissive in the
++    // G-buffer (mrt5, RGB9E5-like) is the screen's colour times the lux buffer's second dword
++    // (`s_buffer_load_dword .., s[56:59], 0x4`), 1/L. L is ComputeLuxCompressionInfoSmooth's
++    // level (3fe821a8916a4564: [L, 1/L, 8, 1/8]): it rises with the scene's luminance up to its
++    // cap, 256, and the lighting (TL_PS_*EMISSIVE) multiplies the emissive back by L. On the
++    // screen the phone is then its colour times the exposure alone: readable in the evening
++    // (L 10.7, exposure 0.205), a thousand times darker at noon (L 256, exposure 1.97e-4),
++    // black under its reflection.
++    //
++    // The replacement takes max(1/L, L^1.5/512) in place of 1/L, in both of the program's ways
++    // to the emissive (0x1638 and 0x172c): unchanged up to L = 12 (evening, night), 8 in place
++    // of 1/256 at L = 256, the screen there about twice as bright as in the evening (the
++    // exposure falls about as L^-2.2 between the two measures). L^1.5/512 is taken on the
++    // bits: b + b/2 less 0x24400000 (exact at powers of two, within 8% between them; 0 if that
++    // borrows). Both dwords are loaded into s[6:7], s9 holds b/2: none of the three is read
++    // again after 0x1638 (the only branch from there goes forward). The lux values are
++    // positive, so the unsigned maximum of their bits is that of the numbers. For lack of room,
++    // the channels lose their `v_min_f32 .., 65000`: the `v_med3_f32 .., 0, 65408` after it
++    // still clamps them, at the format's largest value.
++    Code {
++        len: 7040,
++        fnv: 0x9d88_3fda_e7bb_eed0,
++        from: 0x1638,
++        to: 0x166c,
++        every_host: true,
++        words: &[
++            0xF424_019C, // 1638 s_buffer_load_dwordx2 s[6:7], s[56:59], 0x0: L, 1/L
++            0xFA00_0000, // 163c
++            0x7E38_0284, // 1640 v_mov_b32 v28, 4 (the title's)
++            0xBF8C_C07F, // 1644 s_waitcnt lgkmcnt(0)
++            0x9009_8106, // 1648 s_lshr_b32 s9, s6, 1
++            0x8006_0906, // 164c s_add_u32 s6, s6, s9
++            0x8086_FF06, // 1650 s_sub_u32 s6, s6, lit(0x24400000): L^1.5/512
++            0x2440_0000, // 1654
++            0x8506_0680, // 1658 s_cselect_b32 s6, 0, s6
++            0x8486_0706, // 165c s_max_u32 s6, s6, s7
++            0x0E20_2606, // 1660 v_mul_legacy_f32 v16, s6, v19 (the title's at 0x1648)
++            0x0E22_2806, // 1664 v_mul_legacy_f32 v17, s6, v20
++            0x0E24_2C06, // 1668 v_mul_legacy_f32 v18, s6, v22
++        ],
++    },
++    // The same program, its other way (the emissive with the normal packed beside it): the
++    // load (s4 in the title's) into s[6:7]...
++    Code {
++        len: 7040,
++        fnv: 0x9d88_3fda_e7bb_eed0,
++        from: 0x172c,
++        to: 0x1734,
++        every_host: true,
++        words: &[
++            0xF424_019C, // 172c s_buffer_load_dwordx2 s[6:7], s[56:59], 0x0: L, 1/L
++            0xFA00_0000, // 1730
++        ],
++    },
++    // ...and the factor where it is used.
++    Code {
++        len: 7040,
++        fnv: 0x9d88_3fda_e7bb_eed0,
++        from: 0x176c,
++        to: 0x1798,
++        every_host: true,
++        words: &[
++            0xBF8C_C07F, // 176c s_waitcnt lgkmcnt(0)
++            0x9009_8106, // 1770 s_lshr_b32 s9, s6, 1
++            0x8006_0906, // 1774 s_add_u32 s6, s6, s9
++            0x8086_FF06, // 1778 s_sub_u32 s6, s6, lit(0x24400000): L^1.5/512
++            0x2440_0000, // 177c
++            0x8506_0680, // 1780 s_cselect_b32 s6, 0, s6
++            0x8486_0706, // 1784 s_max_u32 s6, s6, s7
++            0x0E26_2606, // 1788 v_mul_legacy_f32 v19, s6, v19 (the title's at 0x1770)
++            0x0E28_2806, // 178c v_mul_legacy_f32 v20, s6, v20
++            0x0E2C_2C06, // 1790 v_mul_legacy_f32 v22, s6, v22
++            0x0E40_3B1B, // 1794 v_mul_legacy_f32 v32, v27, v29 (0x177c)
++        ],
++    },
+ ]
+ }

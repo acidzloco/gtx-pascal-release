@@ -2,9 +2,9 @@
 
 Pakej ni bagi kad GTX (yang takde mesh shader) jalankan game melalui meshemu proxy.
 
-**Status: BETA — pakej `v3-beta`, 12 Disember 2026.** Air laut dah betul, cop hantu atas dinding dah
-hilang, shade berdetail. Crash kelas mesh+bary-GS dah ditutup untuk dua keluarga yang kami ukur, kelas
-umum belum terbukti. **Malam belum diuji** (baca bahagian "Main"). Log kau yang paling membantu.
+**Status: BETA — pakej `v4`, 13 Disember 2026.** Malam dah betul: tak lagi putih silau atau rupa "cartoon",
+lampu jalan dan lampu kereta menyerlah. Skrin phone boleh baca. Fix sampler untuk crash Xid 13 "TEX LAYOUT"
+dah masuk (belum terbukti 60 minit). Air laut, shade dan cop hantu kekal macam v3. Log kau yang paling membantu.
 
 ## Apa kau perlukan sendiri (TAK ada dalam pakej)
 
@@ -47,6 +47,12 @@ Takde shader game dalam pakej ni. Folder `Larp\bin\meshemu\cache\` dibina sendir
    `Larp\bin\meshemu\cache\noaav\*.failed` kalau ada — marker tu kekal dan buat proxy ingat shader tu
    memang tak boleh dibaiki.
 
+## Gamma 15 (penting, sekali je)
+
+Dalam game tekan **F10 -> Picture -> gamma = 15** (atau tulis `gamma = 15` dalam
+`Larp\data\7952987A\settings.ini`). Gamma 20 naikkan semua bayang jadi kelabu macam berkabus; 15 paling dekat
+dengan rupa kad RTX dalam scene yang sama.
+
 ## Main
 
 Buka PowerShell biasa dalam `Larp\bin`, run:
@@ -58,14 +64,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\run-gtx.ps1
 **Launch pertama lambat: 15-30 minit CPU penuh** (~90 000 pipeline diterjemah + shader mesh
 ditukar). Jangan kill. Launch seterusnya jauh lebih cepat.
 
-Default dalam launcher (12-12): `-Level 4 -Reach 0.85 -Most 2.5 -Estimate 0 -Reflection 0`.
+Default dalam launcher (v4, 13-12): `-Global 4 -Level 4 -Reach 0.85 -Most 2.5 -Estimate 0 -Reflection 0`.
 
 | Param | Default | Bila nak ubah |
 |---|---|---|
-| `-Estimate 0` | 0 | **Jangan ubah kecuali malam.** `-Estimate 1.2` = behavior lama (13-tap). Guna hanya kalau malam jadi silau/awan hitam, dan tulis dalam report yang kau guna 1.2 |
+| `-Global` | 4 | **Biar.** Lantai cahaya ikut terang scene: malam kekal gelap. `-Global 0` = lantai tetap lama (malam jadi putih/"cartoon") |
+| `-Estimate 0` | 0 | Biar. `-Global` menang atas dia |
 | `-Level` | 4 | VRAM kecil (1060 3GB/6GB) atau kerap crash awal: `-Level 2` |
 | `-Reach` | 0.85 | Biar. Rendah = lebih gelap dan lebih berkontras |
-| `-Most` | 2.5 | Biar. 12 dah diuji: tak membantu, cuma buang masa |
+| `-Most` | 2.5 | Kalau malam nampak petak-petak warna atas tangan/lengan watak: cuba `-Most 1.5` dan report |
+| `-Dred` | off | Hanya untuk buru crash: rekod punca crash dalam log, tapi **FPS jatuh 3-4 kali** |
 | `-Reflection` | 0 | Kalau nampak titik putih berkelip atas air: `-Reflection 2` (naik 3-4 kalau awan nampak lembut) |
 | `-Skip` | kosong | **Jangan skip program RT.** Kita dah cuba: jetski hilang dan device removed |
 
@@ -73,6 +81,9 @@ Jangan run benda berat lain masa test (render, AI, browser banyak tab). Audio cr
 bukan bug shader.
 
 ## Lepas crash / habis main
+
+**Kalau crash: RESTART PC dulu sebelum main semula.** Tanpa restart, crash datang berturut-turut dan makin
+cepat (kami ukur: 14, 12.5, 12, 3.5 minit). Lepas restart, run 111 minit bersih.
 
 Script akan cetak `send folder: ...\Larp\logs\gtx-<tarikh>`. **Zip folder tu dan hantar balik**, sekali
 dengan:
@@ -101,8 +112,14 @@ Delete `Larp\bin\d3d12.dll`, `Larp\bin\run-gtx.ps1`, folder `Larp\bin\meshemu\`,
 
 ## 中文速查（简要）
 
-**状态：BETA（`v3-beta`，2026-12-12）。** 海面反射正常，墙上的鬼影复制已消失，阴影有细节。网格着色器
-首绘崩溃对已测的两个家族已关闭，整体类别尚未证明。**夜间尚未测试。**
+**状态：BETA（`v4`，2026-12-13）。** 夜晚已修好：不再整屏发白，也不再像"卡通"，路灯和车灯清晰突出。
+手机屏幕可以看清。针对 Xid 13 "TEX LAYOUT" 崩溃的采样器修复已加入（尚未经 60 分钟验证）。
+海面反射、阴影细节、无鬼影与 v3 相同。
+
+**请把 gamma 设为 15**：游戏内按 **F10 -> Picture -> gamma = 15**（或在
+`Larp\data\7952987A\settings.ini` 写 `gamma = 15`）。gamma 20 会让阴影发灰像起雾。
+
+**崩溃后请先重启电脑再玩。** 不重启的话崩溃会接连发生、一次比一次快；重启后可连续 111 分钟无崩溃。
 
 自己需要准备：① 自己的游戏 dump；② 完整 LARP v1.2.3 且 `configure.cmd` 已指向游戏；
 ③ NVIDIA Pascal 驱动（我们测的是 581.57，用别的版本请在报告里写版本号）；
@@ -117,8 +134,9 @@ Delete `Larp\bin\d3d12.dll`, `Larp\bin\run-gtx.ps1`, folder `Larp\bin\meshemu\`,
 `powershell -NoProfile -ExecutionPolicy Bypass -File .\run-gtx.ps1`
 首次启动要翻译约 90 000 条管线，**CPU 满载 15-30 分钟属正常，不要强杀**。
 
-默认值：`-Level 4 -Reach 0.85 -Most 2.5 -Estimate 0 -Reflection 0`。
-`-Estimate` **只在夜间有问题时才改成 1.2**，并在报告里注明；`-Level 2` 给 3GB/6GB 卡；
+默认值（v4）：`-Global 4 -Level 4 -Reach 0.85 -Most 2.5 -Estimate 0 -Reflection 0`。
+`-Global 4` 让补光下限跟随场景亮度（夜里保持暗）；`-Global 0` 是旧的固定下限（夜里发白）。
+夜间人物手臂出现彩色小方块时可试 `-Most 1.5` 并报告；`-Dred` 只用于排查崩溃（帧率掉 3-4 倍）；`-Level 2` 给 3GB/6GB 卡；
 水面有白色闪点用 `-Reflection 2`；**不要 `-Skip` 光线追踪程序**（会让物体消失并 device removed）。
 
 出问题后：把 `Larp\logs\gtx-<日期>` 整个文件夹压缩寄回，附上显卡型号、驱动版本、玩了多久、崩溃时在做什么

@@ -73,3 +73,19 @@ adds the switch to `SWITCHES`, and passes query-carrying replacements over under
 
 `LARP_RT_MISS`（让被替换的光线查询点一律 miss，使不支持 DXR tier 1.1 的显卡也能接受该程序）移植自
 [cicicitroen/pascal-gtx10](https://github.com/cicicitroen/pascal-gtx10)（GPL-3.0）。
+
+v4 also copies cicicitroen's phone-screen fix as-is: the three `Code` entries for program
+`909d7b7af414d9e0` in `crates/larp-shader/src/emit/by_hash/code.rs` (GPL-3.0).
+
+v4 还原样复制了 cicicitroen 的手机屏幕修复：`crates/larp-shader/src/emit/by_hash/code.rs` 中程序
+`909d7b7af414d9e0` 的三条 `Code` 条目（GPL-3.0）。
+
+## ReVIctory (staticman256), via LARP 1.2.6rc1
+
+The guard that gives a null view instead of `CreateSampler` when a sampler record sits in a view heap
+(`sampler_in_views` in `crates/larp-gpu/src/descriptor/host.rs`) is ported from LARP 1.2.6rc1, which took it
+from ReVIctory commit c8e29fa by staticman256 (2026-12-03). GPL-3.0, like LARP.
+
+当采样器记录位于视图堆中时写入空视图、而不调用 `CreateSampler` 的保护（`crates/larp-gpu/src/descriptor/host.rs`
+中的 `sampler_in_views`）移植自 LARP 1.2.6rc1，后者取自 staticman256 的 ReVIctory 提交 c8e29fa（2026-12-03）。
+与 LARP 相同，GPL-3.0。

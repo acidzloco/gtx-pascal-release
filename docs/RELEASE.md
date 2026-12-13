@@ -1,3 +1,25 @@
+# Release state — v4, 2026-12-13
+
+| file | sha256 (first 8) | what it is |
+|---|---|---|
+| `Larp\bin\larp.exe` | CF207CD6 | LARP v1.2.3 + `local` + `rtmiss` + `v4` patches (built and tested as `larp-stable-m4.exe`, then renamed: the NVIDIA shader-heap profile matches the file name `larp.exe`) |
+| `Larp\bin\d3d12.dll` | 7BBB1941 | proxy, unchanged since v2 |
+| `launcher/run-gtx.ps1` | 132C38C4 | launcher: `-Global 4` default, `-Floor`, `-Dred` and `-Aftermath` set after the env clear (they were wiped before), `-Vise` opt-in |
+
+Preset changes from v3: `LARP_AMBIENT_GLOBAL = 4` (ambient mode 4: floor = min(level, 4 x the frame's mean
+radiance over a 16x16 grid, taps capped), `LARP_AMBIENT_ESTIMATE_FLOOR = 0.008` (`-Floor`), gamma 15 in
+`settings.ini` (no env var; F10 -> Picture). DRED stays off: measured 22.5 -> 5.5 fps median with it on.
+
+Measured on the GTX 1080 Ti (run 2026-12-13 19:19, `-Global 4`, gamma 15): 28+ min, 0 device removals,
+0 errors other than the known `larp_gpu::regions` notes, 19.8 fps median. Night prologue: no white frames
+(p10 1.7 / p50 13.5 / p95 40 on the in-game night). Earlier the same day, mode 0 (constant floor) gave a
+continuous run of white frames (p10 > 200) in the same cutscene.
+
+Not yet proven: a 60 min run on this exact build, and that the sampler guard closes Xid 13 (it did not fire
+in 28 min, so this run is no evidence either way).
+
+---
+
 # Release state — v2, 2026-12-11
 
 What is in the package, and where each number came from. Every sha below was read off the disk this

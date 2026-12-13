@@ -2,7 +2,8 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File run-gtx.ps1
 # Optional: -Level 2.5 -Reach 0.7 (ambient), -Reflection 2 (reflection clamp/fill), -NoBatch (slower).
 # Logs go to Larp\logs\gtx-<date-time>\ (run log + meshemu.log). Send that folder back after a crash.
-param([string]$Level = '4', [string]$Reach = '0.85', [string]$Reflection = '0', [switch]$NoBatch, [string]$Exe = 'larp.exe')
+# -Global 4: night-aware ambient floor (see below). -Vise: load VISE 0.4.0 (Luau scripts, e.g. scripts\nofilter.luau) for this run only. See VISE-STAGED.txt.
+param([string]$Level = '4', [string]$Reach = '0.85', [string]$Most = '2.5', [string]$Estimate = '0', [string]$Reflection = '0', [string]$Skip = '', [switch]$NoBatch, [string]$Exe = 'larp.exe', [switch]$Vise, [string]$Global = '4', [switch]$Aftermath, [switch]$Dred, [switch]$NoVise, [string]$Floor = '0.008')
 $ErrorActionPreference = 'Stop'
 $bin  = $PSScriptRoot
 $here = Split-Path -Parent $bin
@@ -16,12 +17,29 @@ if (-not (Test-Path (Join-Path $bin 'd3d12.dll'))) { throw 'no d3d12.dll (meshem
 if (-not (Test-Path (Join-Path $bin 'meshemu\tools\larp-bary-gs.exe'))) { throw 'no meshemu\tools\larp-bary-gs.exe' }
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+# v4 defaults (2026-12-13): night-aware ambient floor (-Global 4), no VISE, no DRED. Set gamma 15 in F10 -> Picture
+# (settings.ini `gamma = 15`): gamma 20 lifts every shadow to grey. -Global 0 = the old constant floor, which
+# turns night scenes white (the night prologue) and flat. -Vise loads VISE + No Filter (optional, not shipped).
+if ($NoVise) { $Vise = $false }
 $out = Join-Path $here "logs\gtx-$stamp"
 New-Item -ItemType Directory -Force $out | Out-Null
-
+# -Aftermath (2026-12-13): NVIDIA Aftermath crash dumps into <run folder>\aftermath (the faulting shader of a
+# device removal, e.g. the Xid 13 TEX LAYOUT crashes). Runs larp-aftermath.exe (same source, built with
+# --features aftermath) unless -Exe names another; GFSDK_Aftermath_Lib.x64.dll must sit in bin.
 Get-ChildItem env:LARP_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
+# Set after the clear above (2026-12-13 fix: set before it, -Dred and -Aftermath were wiped and never on).
+# -Dred (2026-12-13): Windows' device-removed data (any card, GTX too): on a crash the log names the
+# command each list stopped at and the faulting address. COSTS 3-4x FPS (22 -> 5.5 measured): crash hunts only.
+$env:LARP_D3D12_DRED = $(if ($Dred) { '1' } else { '' })
+if ($Aftermath) {
+    if ($Exe -eq 'larp.exe') { $Exe = 'larp-aftermath.exe' }
+    $env:LARP_AFTERMATH = Join-Path $out 'aftermath'
+    New-Item -ItemType Directory -Force $env:LARP_AFTERMATH | Out-Null
+    $env:LARP_AFTERMATH_PATH = $bin
+}
+
 Get-ChildItem env:MESHEMU_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
-$env:RUST_LOG = 'info'
+$env:RUST_LOG = $(if ($Aftermath) { 'info,larp_gpu::aftermath=debug' } else { 'info' })  # Aftermath says 'on' at debug
 $env:LARP_CACHE_DIR  = Join-Path $here 'cache'
 $env:LARP_DATA_DIR   = Join-Path $here 'data'
 # 30: the title's pacer takes 30/40/60 only. A 25 or 24 lock has to come from RTSS or the driver.
@@ -38,9 +56,17 @@ $env:LARP_AMBIENT_REACH = $Reach
 # sky went black at dawn, and 1.2 measured clean at all four times of day. The floor share keeps a dark
 # foreground out of pure black; MOST clamps the noise the title's probe resolve leaves behind (the glitter on
 # matte surfaces).
-$env:LARP_AMBIENT_ESTIMATE = '1.2'
-$env:LARP_AMBIENT_ESTIMATE_FLOOR = '0.008'
-$env:LARP_AMBIENT_MOST = '2.5'
+$env:LARP_AMBIENT_ESTIMATE = $Estimate  # -Estimate 0 (default since 2026-12-12 17:00): no 13-tap estimate, constant floor = level. With RT_MISS the 13 taps copied bright objects (jetski ghosts, light streaks) and crushed shade; -Estimate 1.2 = old. -Global (on by default) wins over it.
+$env:LARP_AMBIENT_ESTIMATE_FLOOR = $Floor  # -Floor: least floor as a share of level (mode 2-4); 0.008 = crushes dark ground when looking down in mode 4, source default 0.25
+# -Global <gain> (2026-12-13, off = 0): one floor for the whole frame = gain x the frame's mean radiance, capped at
+# -Level. Day = the constant floor's look, night falls with the frame (Estimate 0 made far trees glow at night).
+# Wins over -Estimate. Needs larp.exe with ambient mode 4 (2026-12-13 or later).
+$env:LARP_AMBIENT_GLOBAL = $Global
+# -Most: cap as a multiple of the floor. 12 tested 2026-12-12 with RT_MISS: did NOT lift the dark shade, back to 2.5.
+$env:LARP_AMBIENT_MOST = $Most
+# No hardware ray query tier 1.1 on GTX 10: every translated ray query misses, so reflections/GI fall back to
+# the title's own miss path (sky/probes) instead of the refused program leaving black (ported from cicicitroen/pascal-gtx10).
+$env:LARP_RT_MISS = '1'
 # The screen-space reflections the title resolves are capped against their 3x3 neighbourhood, and pixels that
 # carry nothing take the neighbourhood's average (crates/larp-gpu/src/reflection.rs). The gain is how many
 # times its neighbours' mean a pixel may be, so a HIGHER gain is looser (keeps real clouds, kills only the
@@ -59,6 +85,7 @@ $env:MESHEMU_BATCH = $(if ($NoBatch) { '' } else { '1' })
 # pipelines (the shader ids are the title's own 16-hex hashes) costs no measurable fps and leaves the rest of
 # the lighting alone — measured on a Pascal build of the same title.
 $env:LARP_SKIP_PIPELINES = 'f22a76fcb967ee59,b58eb3ca6ee46427,f607780aa8e502d0'
+if ($Skip) { $env:LARP_SKIP_PIPELINES += ',' + $Skip }  # -Skip <hash,hash>: extra programs to drop, for bisecting
 
 # `attributeAtVertex` lowering runs in tools\aav_fix.py, so the proxy needs a Python 3.6+ it can start
 # ("py -3", then "python"; the script uses f-strings, so 2.x and 3.0-3.5 do not count). Without one the
@@ -85,12 +112,48 @@ if (-not $python) {
     }
 }
 
-"GTX run $stamp  level=$Level reach=$Reach reflection=$Reflection batch=$(-not $NoBatch)  logs: $out"
+# VISE rides in on larp.exe's static xinput1_4.dll import, so a proxy left in bin would load into EVERY exe
+# here (larp-aftermath.exe crash captures too). It is only present while a -Vise run is up: copied from
+# xinput1_4.dll.vise-off before the launch, deleted after the exit. A leftover proxy (a killed run) is
+# deleted here on the next run without -Vise; anything else named xinput1_4.dll is not touched.
+$viseOff   = Join-Path $bin 'xinput1_4.dll.vise-off'
+$viseProxy = Join-Path $bin 'xinput1_4.dll'
+function Remove-ViseProxy {
+    if ((Test-Path $viseProxy) -and (Test-Path $viseOff) -and
+        (Get-FileHash $viseProxy).Hash -eq (Get-FileHash $viseOff).Hash) {
+        try { Remove-Item $viseProxy -Force }
+        catch { Write-Warning 'xinput1_4.dll (VISE proxy) still in use: it is removed on the next run without -Vise' }
+    }
+}
+if ($Vise) {
+    if (-not (Test-Path $viseOff)) { throw 'no xinput1_4.dll.vise-off in Larp\bin: VISE is not staged (see VISE-STAGED.txt)' }
+    if ((Test-Path $viseProxy) -and (Get-FileHash $viseProxy).Hash -ne (Get-FileHash $viseOff).Hash) {
+        throw 'Larp\bin\xinput1_4.dll exists and is not the VISE proxy: refusing to overwrite it'
+    }
+    Copy-Item $viseOff $viseProxy -Force
+    Remove-Item (Join-Path $bin 'vise.log') -ErrorAction SilentlyContinue
+} else {
+    Remove-ViseProxy
+}
+
+"GTX run $stamp  level=$Level reach=$Reach most=$Most estimate=$Estimate global=$Global floor=$Floor aftermath=$([bool]$Aftermath) dred=$([bool]$Dred) exe=$Exe reflection=$Reflection skip=$Skip batch=$(-not $NoBatch) vise=$([bool]$Vise)  logs: $out"
 $args_ = @('run', "`"$title`"", '--execute', '--console', 'series-s', '--', '-skipToIIS')
-$p = Start-Process -FilePath (Join-Path $bin $Exe) -ArgumentList $args_ -NoNewWindow -PassThru `
-     -RedirectStandardOutput (Join-Path $out 'run.log') -RedirectStandardError (Join-Path $out 'run.log.err')
-$null = $p.Handle
-$p.WaitForExit()
+try {
+    $p = Start-Process -FilePath (Join-Path $bin $Exe) -ArgumentList $args_ -NoNewWindow -PassThru `
+         -RedirectStandardOutput (Join-Path $out 'run.log') -RedirectStandardError (Join-Path $out 'run.log.err')
+    $null = $p.Handle
+    $p.WaitForExit()
+} finally {
+    if ($Vise) {
+        Remove-ViseProxy
+        $viseLog = Join-Path $bin 'vise.log'
+        if (Test-Path $viseLog) {
+            Copy-Item $viseLog (Join-Path $out 'vise.log') -Force
+        } else {
+            Write-Warning 'VISE wrote no vise.log this run: it never booted (proxy present? title image matched?). The run itself is still valid, just without VISE.'
+        }
+    }
+}
 Copy-Item (Join-Path $bin 'meshemu\meshemu.log') (Join-Path $out 'meshemu.log') -ErrorAction SilentlyContinue
 Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion, AdapterRAM |
     Format-List | Out-File (Join-Path $out 'gpu.txt')
