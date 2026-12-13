@@ -66,7 +66,7 @@ do without geometry hardware:
 > and DXR tier 1.1, so the proxy and `LARP_RT_MISS` here would only cost image and speed. Use
 > [`docs/SOP-AMD.md`](docs/SOP-AMD.md) and `launcher/run-amd.ps1` instead.
 
-Short version: back up `Larp\bin\larp.exe` and `Larp\bin\d3d12.dll`, copy this package's `Larp\`
+Download **`gtx-pascal-v4.zip`** from [Releases](https://github.com/acidzloco/gtx-pascal-release/releases/latest) (built from this repo's source and patches; `SHA256SUMS.txt` inside). Short version: back up `Larp\bin\larp.exe` and `Larp\bin\d3d12.dll`, copy this package's `Larp\`
 over your install, set the shader heap once as Administrator:
 
 ```

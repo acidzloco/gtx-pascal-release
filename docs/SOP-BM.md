@@ -33,7 +33,7 @@ Takde shader game dalam pakej ni. Folder `Larp\bin\meshemu\cache\` dibina sendir
 
 1. **Backup dulu** `Larp\bin\larp.exe`: rename jadi `larp.exe.original`.
    Kalau ada `Larp\bin\d3d12.dll`, rename jadi `d3d12.dll.original`.
-2. Extract zip. Copy folder `Larp\` dari zip ke atas folder `Larp\` kau (pilih *Replace*).
+2. Download **`gtx-pascal-v4.zip`** dari https://github.com/acidzloco/gtx-pascal-release/releases/latest (中文：从这里下载). Extract zip. Copy folder `Larp\` dari zip ke atas folder `Larp\` kau (pilih *Replace*).
 3. Sekali je, buka **PowerShell as Administrator** dalam folder `Larp\bin`, run:
    ```
    .\larp.exe nv-profile --mb 2048
@@ -125,7 +125,7 @@ Delete `Larp\bin\d3d12.dll`, `Larp\bin\run-gtx.ps1`, folder `Larp\bin\meshemu\`,
 ③ NVIDIA Pascal 驱动（我们测的是 581.57，用别的版本请在报告里写版本号）；
 ④ **Python 3.6+ 在 PATH 中**（`py -3` 或 `python`）—— 否则旧的 `attributeAtVertex` 首绘崩溃会回来。
 
-安装：先备份 `larp.exe`（和 `d3d12.dll`），解压覆盖 `Larp\`；管理员 PowerShell 里运行一次
+安装：从 https://github.com/acidzloco/gtx-pascal-release/releases/latest 下载 `gtx-pascal-v4.zip`；先备份 `larp.exe`（和 `d3d12.dll`），解压覆盖 `Larp\`；管理员 PowerShell 里运行一次
 `.\larp.exe nv-profile --mb 2048`（6GB 卡用 `--mb 1024`）；再运行一次
 `py -3 -c "import sys; print(sys.version)"` 确认 Python，然后**删除** `Larp\bin\meshemu\cache\noaav\*.failed`
 （如果有），否则那些着色器永远不会再被修复。
