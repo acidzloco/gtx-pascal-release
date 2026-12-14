@@ -1,9 +1,9 @@
 # GTX (Pascal) launcher for LARP + meshemu proxy. Put this file in Larp\bin and run:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File run-gtx.ps1
-# Optional: -Level 2.5 -Reach 0.7 (ambient), -Reflection 2 (reflection clamp/fill), -NoBatch (slower).
+# Optional: -Level 8 -Reach 0.85 (ambient), -Reflection 2 (reflection clamp/fill), -NoBatch (slower).
 # Logs go to Larp\logs\gtx-<date-time>\ (run log + meshemu.log). Send that folder back after a crash.
-# -Global 4: night-aware ambient floor (see below). -Vise: load VISE 0.4.0 (Luau scripts, e.g. scripts\nofilter.luau) for this run only. See VISE-STAGED.txt.
-param([string]$Level = '4', [string]$Reach = '0.85', [string]$Most = '2.5', [string]$Estimate = '0', [string]$Reflection = '0', [string]$Skip = '', [switch]$NoBatch, [string]$Exe = 'larp.exe', [switch]$Vise, [string]$Global = '4', [switch]$Aftermath, [switch]$Dred, [switch]$NoVise, [string]$Floor = '0.008')
+# -Global 6: night-aware ambient floor (see below). -Vise: load VISE 0.4.0 (Luau scripts, e.g. scripts\nofilter.luau) for this run only. See VISE-STAGED.txt.
+param([string]$Level = '8', [string]$Reach = '0.85', [string]$Most = '2.5', [string]$Estimate = '0', [string]$Reflection = '2', [string]$Skip = '', [switch]$NoBatch, [string]$Exe = 'larp.exe', [switch]$Vise, [string]$Global = '6', [switch]$Aftermath, [switch]$Dred, [switch]$NoVise, [string]$Floor = '0.008', [bool]$SkyMiss = $true)
 $ErrorActionPreference = 'Stop'
 $bin  = $PSScriptRoot
 $here = Split-Path -Parent $bin
@@ -17,9 +17,10 @@ if (-not (Test-Path (Join-Path $bin 'd3d12.dll'))) { throw 'no d3d12.dll (meshem
 if (-not (Test-Path (Join-Path $bin 'meshemu\tools\larp-bary-gs.exe'))) { throw 'no meshemu\tools\larp-bary-gs.exe' }
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-# v4 defaults (2026-12-13): night-aware ambient floor (-Global 4), no VISE, no DRED. Set gamma 15 in F10 -> Picture
-# (settings.ini `gamma = 15`): gamma 20 lifts every shadow to grey. -Global 0 = the old constant floor, which
-# turns night scenes white (the night prologue) and flat. -Vise loads VISE + No Filter (optional, not shipped).
+# v4.1 defaults (2026-12-14): -Level 8 -Global 6, -SkyMiss on, -Reflection 2 on, no VISE, no DRED.
+# Launcher screenshot preset: gamma 20 in F10 -> Picture (settings.ini `gamma = 20`); frame_generation off,
+# exposure default. -Global 0 = the old constant floor, which turns night scenes white (the night prologue) and flat.
+# -Vise loads VISE + No Filter (optional, not shipped).
 if ($NoVise) { $Vise = $false }
 $out = Join-Path $here "logs\gtx-$stamp"
 New-Item -ItemType Directory -Force $out | Out-Null
@@ -27,6 +28,9 @@ New-Item -ItemType Directory -Force $out | Out-Null
 # device removal, e.g. the Xid 13 TEX LAYOUT crashes). Runs larp-aftermath.exe (same source, built with
 # --features aftermath) unless -Exe names another; GFSDK_Aftermath_Lib.x64.dll must sit in bin.
 Get-ChildItem env:LARP_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
+# 2026-12-14: the clear above also wiped LARP_AMBIENT_LIVE set in the shell, so bin\ambient-live.txt was never
+# read (0 "updated live" lines in all Dec-14 logs; calm/night/etc. stayed at defaults). Set it after the clear.
+if (Test-Path (Join-Path $bin 'ambient-live.txt')) { $env:LARP_AMBIENT_LIVE = Join-Path $bin 'ambient-live.txt' }
 # Set after the clear above (2026-12-13 fix: set before it, -Dred and -Aftermath were wiped and never on).
 # -Dred (2026-12-13): Windows' device-removed data (any card, GTX too): on a crash the log names the
 # command each list stopped at and the faulting address. COSTS 3-4x FPS (22 -> 5.5 measured): crash hunts only.
@@ -67,6 +71,10 @@ $env:LARP_AMBIENT_MOST = $Most
 # No hardware ray query tier 1.1 on GTX 10: every translated ray query misses, so reflections/GI fall back to
 # the title's own miss path (sky/probes) instead of the refused program leaving black (ported from cicicitroen/pascal-gtx10).
 $env:LARP_RT_MISS = '1'
+# -SkyMiss (v4.1, on by default): CS_RayMiss for opaque/transparent surfaces left out, so missed reflection rays
+# stop taking the sky's light indoors (glowing eyes, sunglasses, picture glass, mirrors, chrome). Water keeps its own.
+# Needs the v4.1 larp.exe (glowfix base); older exes ignore the variable. Pass -SkyMiss:$false to turn it off.
+if ($SkyMiss) { $env:LARP_SKY_MISS_SKIP = '1' }
 # The screen-space reflections the title resolves are capped against their 3x3 neighbourhood, and pixels that
 # carry nothing take the neighbourhood's average (crates/larp-gpu/src/reflection.rs). The gain is how many
 # times its neighbours' mean a pixel may be, so a HIGHER gain is looser (keeps real clouds, kills only the
@@ -136,7 +144,7 @@ if ($Vise) {
     Remove-ViseProxy
 }
 
-"GTX run $stamp  level=$Level reach=$Reach most=$Most estimate=$Estimate global=$Global floor=$Floor aftermath=$([bool]$Aftermath) dred=$([bool]$Dred) exe=$Exe reflection=$Reflection skip=$Skip batch=$(-not $NoBatch) vise=$([bool]$Vise)  logs: $out"
+"GTX run $stamp  level=$Level reach=$Reach most=$Most estimate=$Estimate global=$Global floor=$Floor aftermath=$([bool]$Aftermath) dred=$([bool]$Dred) exe=$Exe reflection=$Reflection skip=$Skip batch=$(-not $NoBatch) vise=$([bool]$Vise) skymiss=$([bool]$SkyMiss)  logs: $out"
 $args_ = @('run', "`"$title`"", '--execute', '--console', 'series-s', '--', '-skipToIIS')
 try {
     $p = Start-Process -FilePath (Join-Path $bin $Exe) -ArgumentList $args_ -NoNewWindow -PassThru `

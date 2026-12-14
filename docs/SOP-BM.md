@@ -2,9 +2,11 @@
 
 Pakej ni bagi kad GTX (yang takde mesh shader) jalankan game melalui meshemu proxy.
 
-**Status: BETA — pakej `v4`, 13 Disember 2026.** Malam dah betul: tak lagi putih silau atau rupa "cartoon",
-lampu jalan dan lampu kereta menyerlah. Skrin phone boleh baca. Fix sampler untuk crash Xid 13 "TEX LAYOUT"
-dah masuk (belum terbukti 60 minit). Air laut, shade dan cop hantu kekal macam v3. Log kau yang paling membantu.
+**Status: BETA — pakej `v4.1`, 14 Disember 2026.** Malam dah betul: tak lagi putih silau atau rupa "cartoon",
+lampu jalan dan lampu kereta menyerlah. Mozek pelangi atas kulit/tatu/seluar dah hilang (shader mampat BC1/BC3
+diganti; 0 pipeline ditolak). SkyMiss ON (mata/kaca/cermin dalam rumah tak lagi pantul langit), reflection
+clamp `-Reflection 2` ON. Skrin phone boleh baca. Fix sampler untuk crash Xid 13 "TEX LAYOUT"
+dah masuk (belum terbukti 60 minit). Log kau yang paling membantu.
 
 ## Apa kau perlukan sendiri (TAK ada dalam pakej)
 
@@ -33,7 +35,7 @@ Takde shader game dalam pakej ni. Folder `Larp\bin\meshemu\cache\` dibina sendir
 
 1. **Backup dulu** `Larp\bin\larp.exe`: rename jadi `larp.exe.original`.
    Kalau ada `Larp\bin\d3d12.dll`, rename jadi `d3d12.dll.original`.
-2. Download **`gtx-pascal-v4.zip`** dari https://github.com/acidzloco/gtx-pascal-release/releases/latest (中文：从这里下载). Extract zip. Copy folder `Larp\` dari zip ke atas folder `Larp\` kau (pilih *Replace*).
+2. Download **`gtx-pascal-v4.1.zip`** dari https://github.com/acidzloco/gtx-pascal-release/releases/latest (中文：从这里下载). Extract zip. Copy folder `Larp\` dari zip ke atas folder `Larp\` kau (pilih *Replace*).
 3. Sekali je, buka **PowerShell as Administrator** dalam folder `Larp\bin`, run:
    ```
    .\larp.exe nv-profile --mb 2048
@@ -47,11 +49,12 @@ Takde shader game dalam pakej ni. Folder `Larp\bin\meshemu\cache\` dibina sendir
    `Larp\bin\meshemu\cache\noaav\*.failed` kalau ada — marker tu kekal dan buat proxy ingat shader tu
    memang tak boleh dibaiki.
 
-## Gamma 15 (penting, sekali je)
+## Gamma 20 (penting, sekali je)
 
-Dalam game tekan **F10 -> Picture -> gamma = 15** (atau tulis `gamma = 15` dalam
-`Larp\data\7952987A\settings.ini`). Gamma 20 naikkan semua bayang jadi kelabu macam berkabus; 15 paling dekat
-dengan rupa kad RTX dalam scene yang sama.
+Dalam game tekan **F10 -> Picture -> gamma = 20** (atau tulis `gamma = 20` dalam
+`Larp\data\7952987A\settings.ini`). Ini preset yang dipilih untuk v4.1; `frame_generation = off` dan
+`exposure = default`. Gamma 30 dah max dan buat gambar pudar; kalau nak terang sikit guna exposure +0.25 EV,
+bukan gamma.
 
 ## Main
 
@@ -64,18 +67,24 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\run-gtx.ps1
 **Launch pertama lambat: 15-30 minit CPU penuh** (~90 000 pipeline diterjemah + shader mesh
 ditukar). Jangan kill. Launch seterusnya jauh lebih cepat.
 
-Default dalam launcher (v4, 13-12): `-Global 4 -Level 4 -Reach 0.85 -Most 2.5 -Estimate 0 -Reflection 0`.
+Default dalam launcher (v4.1, 14-12): `-Global 6 -Level 8 -Reach 0.85 -Most 2.5 -Estimate 0 -Reflection 2`,
+`-SkyMiss` ON (matikan dengan `-SkyMiss:$false`).
 
 | Param | Default | Bila nak ubah |
 |---|---|---|
-| `-Global` | 4 | **Biar.** Lantai cahaya ikut terang scene: malam kekal gelap. `-Global 0` = lantai tetap lama (malam jadi putih/"cartoon") |
+| `-Global` | 6 | **Biar.** Lantai cahaya ikut terang scene: malam kekal gelap. `-Global 0` = lantai tetap lama (malam jadi putih/"cartoon") |
 | `-Estimate 0` | 0 | Biar. `-Global` menang atas dia |
-| `-Level` | 4 | VRAM kecil (1060 3GB/6GB) atau kerap crash awal: `-Level 2` |
+| `-Level` | 8 | VRAM kecil (1060 3GB/6GB) atau kerap crash awal: `-Level 4` |
 | `-Reach` | 0.85 | Biar. Rendah = lebih gelap dan lebih berkontras |
-| `-Most` | 2.5 | Kalau malam nampak petak-petak warna atas tangan/lengan watak: cuba `-Most 1.5` dan report |
+| `-Most` | 2.5 | Biar (mozek tangan dah dibaiki oleh shader BC, bukan dengan `-Most`) |
+| `-SkyMiss` | ON | Biar ON. Matikan (`-SkyMiss:$false`) hanya kalau nak uji pantulan kaca lama |
+| `-Reflection` | 2 | Titik putih berkelip atas air: default 2 (naik 3-4 kalau awan nampak lembut; 0 = off) |
 | `-Dred` | off | Hanya untuk buru crash: rekod punca crash dalam log, tapi **FPS jatuh 3-4 kali** |
-| `-Reflection` | 0 | Kalau nampak titik putih berkelip atas air: `-Reflection 2` (naik 3-4 kalau awan nampak lembut) |
 | `-Skip` | kosong | **Jangan skip program RT.** Kita dah cuba: jetski hilang dan device removed |
+
+Fail `Larp\bin\shader-replace\*.compute.dxil` dalam pakej ni ialah pengganti BC1/BC3 buatan kita sendiri
+(bukan data game) — jangan padam. Log yang betul ada baris `shader replaced hash="4e296b1885c37b29"` dan
+`hash="95988cc1e16f1d89"`, dan `host pipeline: refused` = 0.
 
 Jangan run benda berat lain masa test (render, AI, browser banyak tab). Audio crackle = CPU starving,
 bukan bug shader.
@@ -112,12 +121,12 @@ Delete `Larp\bin\d3d12.dll`, `Larp\bin\run-gtx.ps1`, folder `Larp\bin\meshemu\`,
 
 ## 中文速查（简要）
 
-**状态：BETA（`v4`，2026-12-13）。** 夜晚已修好：不再整屏发白，也不再像"卡通"，路灯和车灯清晰突出。
-手机屏幕可以看清。针对 Xid 13 "TEX LAYOUT" 崩溃的采样器修复已加入（尚未经 60 分钟验证）。
-海面反射、阴影细节、无鬼影与 v3 相同。
+**状态：BETA（`v4.1`，2026-12-14）。** 夜晚已修好：不再整屏发白，也不再像"卡通"，路灯和车灯清晰突出。
+皮肤/纹身/衣服上的彩虹马赛克已修复（替换 BC1/BC3 压缩着色器；0 条管线被拒绝）。默认开启 SkyMiss 与
+`-Reflection 2`。手机屏幕可以看清。针对 Xid 13 "TEX LAYOUT" 崩溃的采样器修复已加入（尚未经 60 分钟验证）。
 
-**请把 gamma 设为 15**：游戏内按 **F10 -> Picture -> gamma = 15**（或在
-`Larp\data\7952987A\settings.ini` 写 `gamma = 15`）。gamma 20 会让阴影发灰像起雾。
+**请把 gamma 设为 20**：游戏内按 **F10 -> Picture -> gamma = 20**（或在
+`Larp\data\7952987A\settings.ini` 写 `gamma = 20`）。帧生成关闭，exposure 默认。gamma 30 会发灰；想更亮请调 exposure +0.25 EV。
 
 **崩溃后请先重启电脑再玩。** 不重启的话崩溃会接连发生、一次比一次快；重启后可连续 111 分钟无崩溃。
 
@@ -125,7 +134,7 @@ Delete `Larp\bin\d3d12.dll`, `Larp\bin\run-gtx.ps1`, folder `Larp\bin\meshemu\`,
 ③ NVIDIA Pascal 驱动（我们测的是 581.57，用别的版本请在报告里写版本号）；
 ④ **Python 3.6+ 在 PATH 中**（`py -3` 或 `python`）—— 否则旧的 `attributeAtVertex` 首绘崩溃会回来。
 
-安装：从 https://github.com/acidzloco/gtx-pascal-release/releases/latest 下载 `gtx-pascal-v4.zip`；先备份 `larp.exe`（和 `d3d12.dll`），解压覆盖 `Larp\`；管理员 PowerShell 里运行一次
+安装：从 https://github.com/acidzloco/gtx-pascal-release/releases/latest 下载 `gtx-pascal-v4.1.zip`；先备份 `larp.exe`（和 `d3d12.dll`），解压覆盖 `Larp\`；管理员 PowerShell 里运行一次
 `.\larp.exe nv-profile --mb 2048`（6GB 卡用 `--mb 1024`）；再运行一次
 `py -3 -c "import sys; print(sys.version)"` 确认 Python，然后**删除** `Larp\bin\meshemu\cache\noaav\*.failed`
 （如果有），否则那些着色器永远不会再被修复。
@@ -134,10 +143,12 @@ Delete `Larp\bin\d3d12.dll`, `Larp\bin\run-gtx.ps1`, folder `Larp\bin\meshemu\`,
 `powershell -NoProfile -ExecutionPolicy Bypass -File .\run-gtx.ps1`
 首次启动要翻译约 90 000 条管线，**CPU 满载 15-30 分钟属正常，不要强杀**。
 
-默认值（v4）：`-Global 4 -Level 4 -Reach 0.85 -Most 2.5 -Estimate 0 -Reflection 0`。
-`-Global 4` 让补光下限跟随场景亮度（夜里保持暗）；`-Global 0` 是旧的固定下限（夜里发白）。
-夜间人物手臂出现彩色小方块时可试 `-Most 1.5` 并报告；`-Dred` 只用于排查崩溃（帧率掉 3-4 倍）；`-Level 2` 给 3GB/6GB 卡；
-水面有白色闪点用 `-Reflection 2`；**不要 `-Skip` 光线追踪程序**（会让物体消失并 device removed）。
+默认值（v4.1）：`-Global 6 -Level 8 -Reach 0.85 -Most 2.5 -Estimate 0 -Reflection 2`，`-SkyMiss` 默认开启
+（关闭用 `-SkyMiss:$false`）。
+`-Global 6` 让补光下限跟随场景亮度（夜里保持暗）；`-Global 0` 是旧的固定下限（夜里发白）。
+`-Dred` 只用于排查崩溃（帧率掉 3-4 倍）；`-Level 4` 给 3GB/6GB 卡；不要删除 `Larp\bin\shader-replace\` 里的
+两个 BC 替换着色器（`4e296b1885c37b29`、`95988cc1e16f1d89`，是我们自己编译的替换，不是游戏数据）；
+**不要 `-Skip` 光线追踪程序**（会让物体消失并 device removed）。
 
 出问题后：把 `Larp\logs\gtx-<日期>` 整个文件夹压缩寄回，附上显卡型号、驱动版本、玩了多久、崩溃时在做什么
 （白天/夜晚）、以及所用的 `-Estimate`。**崩溃时不要关窗口**，让启动器自己结束。

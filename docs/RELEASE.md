@@ -1,4 +1,45 @@
-# Release state — v4, 2026-12-13
+# Release state — v4.1, 2026-12-14
+
+| file | sha256 (first 8) | what it is |
+|---|---|---|
+| `Larp\bin\larp.exe` | 6F86BAC1 | LARP v1.2.3 + `local` + `rtmiss` + `v4` patches + `-SkyMiss` (built as `larp-glowfix.exe`, renamed to `larp.exe`: the NVIDIA shader-heap profile matches the file name) |
+| `Larp\bin\shader-replace\4e296b1885c37b29.compute.dxil` | 9FC99A72 | BC1 mip-0 encoder replacement (`CS_CompressBC1Mip0_493aacc1`) |
+| `Larp\bin\shader-replace\95988cc1e16f1d89.compute.dxil` | 90F0195B | BC3 mip-0 encoder replacement (`CS_CompressBC3Mip0_fe9b3daf`) |
+| `Larp\bin\shader-replace\heap-2097152\*.compute.dxil` | (wide variants) | same two encoders built for the 2048 MiB heap |
+| `Larp\bin\d3d12.dll` | 7BBB1941 | proxy, unchanged since v2 |
+| `launcher/run-gtx.ps1` | see `SHA256SUMS.txt` | launcher: `-Level 8 -Global 6`, `-SkyMiss` on by default, `-Reflection 2` on by default, `-Dred`/`-Aftermath` after the env clear, ambient-live.txt pass-through |
+
+Preset changes from v4: `LARP_AMBIENT = 8`, `LARP_AMBIENT_GLOBAL = 6`, `LARP_SKY_MISS_SKIP = 1` (default),
+`LARP_AMBIENT_REFLECTION = 2` (default), gamma 20 in `settings.ini` (F10 -> Picture), frame generation off,
+exposure default.
+The launcher also passes `bin\ambient-live.txt` through `LARP_AMBIENT_LIVE` after its env clear (the old
+launcher wiped it; 0 `updated live` lines in all Dec-14 logs). This `larp.exe` predates the live reader, so it
+ignores the file; the pass-through is for future builds.
+
+Why the two replacements: on the Pascal build those two title compute shaders were refused by the driver
+(`0x8007000E`; `host pipeline: refused ... shaders=[compute 4e296b1885c37b29]` / `95988cc1e16f1d89`), so
+textures compressed at runtime (tattoos, skin decals, NPC clothing variants) were read as garbage blocks —
+the rainbow mosaic on skin and jeans. With the replacements in `Larp\bin\shader-replace\`, the log shows
+`shader replaced hash="4e296b1885c37b29"` and `shader replaced hash="95988cc1e16f1d89"`, and host pipeline
+refusals for the run = 0.
+
+Measured on the GTX 1080 Ti (run `gtx-20261214-194429`, 2026-12-14 19:44, `larp.exe` 6F86BAC1, launcher
+`-Level 8 -Global 6 -SkyMiss -Reflection 2`, gamma 20, frame generation off):
+- `shader replaced` both BC hashes; `host pipeline: refused` = 0 (first run of the day with 0); 5
+  `TraceShadowRays` "does not translate" notes (pre-existing in this line, not new).
+- `larp_gpu::reflection: reflection: clamp reads its settings gain=2.0 fill=true`.
+- 0 device removals so far; 11-14 fps in game (`Reflection 2` on); user verdict: skin/tattoo/cloth mosaic gone,
+  glass doors clean, neighbour lights steady, sunset + sky good.
+- The 60-minute run of this build was still in progress at publication (started 19:44). One glowfix session
+  earlier the same evening ended in `0x887A0005` after ~42 min; a session with 71 F10 setting changes crashed
+  after ~9 min. Restart the PC after a crash (see README Known issues).
+
+Not yet proven at this release: a full 60 min session on this exact package; the SLOTS 8 -> 64 bump for the
+reflection clamp (not rebuilt — `-Reflection 2` ships on the tested binary); FSR frame generation stays off.
+
+---
+
+# SUPERSEDED — v4 release state (2026-12-13)
 
 | file | sha256 (first 8) | what it is |
 |---|---|---|

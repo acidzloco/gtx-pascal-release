@@ -10,6 +10,22 @@ both with 0 device removals. The two crash families measured on
 12-10/12-11 are closed by the proxy lowering `attributeAtVertex`; the general class (any mesh pair
 that needs a barycentric GS) is not proven closed — see [Known issues](#known-issues).
 
+## What's new in v4.1 (2026-12-14)
+
+- **Rainbow mosaic on skin, tattoos and clothes fixed.** Two title compute shaders that compress textures at
+  runtime (`CS_CompressBC1Mip0_493aacc1`, `CS_CompressBC3Mip0_fe9b3daf`) were refused by the driver on Pascal
+  (`0x8007000E`), so runtime-injected textures (tattoos, skin decals, NPC clothing variants) were read as
+  garbage blocks. The package ships small BC1/BC3 encoder replacements in `Larp\bin\shader-replace\`
+  (with their `heap-2097152` wide variants); the title's shaders are replaced at load, 0 pipelines refused.
+- **`-SkyMiss` on by default:** missed reflection rays no longer take the sky's light on opaque/transparent
+  surfaces (glowing eyes, picture glass, mirrors, chrome indoors); water keeps its own.
+- **`-Reflection 2` on by default:** the 3x3 clamp + hole fill for reflection fireflies.
+- **New launcher defaults:** `-Level 8 -Global 6`, gamma 20 in F10 -> Picture (`gamma = 20` in `settings.ini`),
+  frame generation off, exposure default.
+- Measured on the GTX 1080 Ti (run 2026-12-14 19:44, `larp.exe` 6F86BAC1): 2 BC shaders replaced, 0 host
+  pipelines refused, 0 device removals during the session, 11-14 fps at `-Reflection 2`. The 60-minute run was
+  still being watched when this release was published — see Known issues.
+
 ## What's new in v4 (2026-12-13)
 
 - **Night looks like night.** The ambient floor now follows the frame (`-Global 4`, the new default): the
@@ -66,7 +82,7 @@ do without geometry hardware:
 > and DXR tier 1.1, so the proxy and `LARP_RT_MISS` here would only cost image and speed. Use
 > [`docs/SOP-AMD.md`](docs/SOP-AMD.md) and `launcher/run-amd.ps1` instead.
 
-Download **`gtx-pascal-v4.zip`** from [Releases](https://github.com/acidzloco/gtx-pascal-release/releases/latest) (built from this repo's source and patches; `SHA256SUMS.txt` inside). Short version: back up `Larp\bin\larp.exe` and `Larp\bin\d3d12.dll`, copy this package's `Larp\`
+Download **`gtx-pascal-v4.1.zip`** from [Releases](https://github.com/acidzloco/gtx-pascal-release/releases/latest) (built from this repo's source and patches; `SHA256SUMS.txt` inside). Short version: back up `Larp\bin\larp.exe` and `Larp\bin\d3d12.dll`, copy this package's `Larp\`
 over your install, set the shader heap once as Administrator:
 
 ```
@@ -104,24 +120,27 @@ Emulation is ~48 % of GPU time; the run is CPU-bound. Expect roughly: 1080 Ti 14
   demand. 15-30 minutes of pinned CPU on a modern 8-core is normal. Do not kill it.
 - Skinning/mesh quality is emulated, not native: 48 of 8 058 VS/PS register pairs have no remap.
 - **Speckles on water and wet surfaces** (single bright pixels — "fireflies"). Reflection rays that miss
-  without hardware ray tracing leave holes and probe garbage in the reflection resolve. `run-gtx.ps1
-  -Reflection 2` caps each reflected pixel against its 3x3 neighbourhood and fills empty ones
-  (`LARP_AMBIENT_REFLECTION`; it ships off because the A/B on this build is still pending). The gain is how
-  many times its 3x3 neighbours' mean a pixel may be, so higher is looser — 2 first, 3-4 if the cloud
-  reflection looks soft, lower only if the dots survive. The matte-surface version of the same artefact is
-  what `LARP_AMBIENT_MOST` clamps.
+  without hardware ray tracing leave holes and probe garbage in the reflection resolve. v4.1 enables the clamp
+  by default (`-Reflection 2` / `LARP_AMBIENT_REFLECTION=2`): it caps each reflected pixel against its 3x3
+  neighbourhood and fills empty ones. The gain is how many times its 3x3 neighbours' mean a pixel may be, so
+  higher is looser — 2 ships, 3-4 if the cloud reflection looks soft, lower only if dots survive; `-Reflection 0`
+  turns it off. The matte-surface version of the same artefact is what `LARP_AMBIENT_MOST` clamps.
 - **After a crash, restart the PC before playing again.** On 12-13 four crashes followed each other, each sooner
   than the last, with no reboot in between; after a reboot, runs of 111 min were clean. Send the run's folder
   `Larp\logs\gtx-<time>` and your GPU model.
-- **Known v4 limitations (no hardware ray tracing):**
-  - Eyes in dim interiors have no catch-light, and glossy surfaces indoors (glass, picture frames) reflect the sky
-    instead of the room: every ray query misses (`LARP_RT_MISS`).
-  - At night, the arms/hands of the player character can show small coloured squares (probe leftovers that the
-    low night floor no longer hides). Being investigated; `-Most 1.5` may reduce it.
+- **Known v4.1 limitations (no hardware ray tracing):**
+  - Eyes in dim interiors have no catch-light. `-SkyMiss` (on by default in v4.1) stops glossy surfaces indoors
+    (glass, picture frames, mirrors) from reflecting the sky instead of the room.
+  - The rainbow mosaic on arms, skin and clothes is fixed in v4.1 by the BC1/BC3 shader replacements; if it
+    still appears, make sure `Larp\bin\shader-replace\4e296b1885c37b29.compute.dxil` and
+    `95988cc1e16f1d89.compute.dxil` were copied and the run log says `shader replaced`.
   - The floor follows the whole frame, so the same wall can get a little brighter when the camera turns toward
     lights. A steadier version is being tested.
   - Ghosting on fast motion comes from the low frame rate plus TAA. Frame generation needs an upscaler, and
     FSR on a 1080 Ti measured lower fps, so it stays off.
+  - Long-session device removals (`0x887A0005`) are still seen: on 2026-12-14 one glowfix session hit it after
+    ~42 minutes, and a session with many F10 setting changes hit it earlier. Restart the PC after a crash; the
+    60-minute stability run of this exact build was still in progress at publication.
 - **v3 note: the ambient stand-in was a constant floor (`-Estimate 0`, the default since 12-12).**
   The 13-tap estimate it replaced copied bright objects into dark walls (ghost copies on walls, light
   streaks across characters) once `LARP_RT_MISS` changed what the light buffer holds. With the constant
