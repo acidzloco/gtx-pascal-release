@@ -6,7 +6,9 @@ Tested on the same rig as this project: **GTX 1080 Ti**, 2026-12-14, against
 Recorded so GTX 10-series owners can follow the preset that scored **9/10** in our
 side-by-side test (bright, vivid picture, ~16.8 fps in-world vs 12.9 fps for our v4.1 run).
 
-Vodka is a separate GPL-3.0 project (VODKA fork + pascal-gtx10). The values below come
+Vodka ([CheatoOfficial/pascalvodka](https://github.com/CheatoOfficial/pascalvodka), GPL-3.0, Pascal base
+[cicicitroen/pascal-gtx10](https://github.com/cicicitroen/pascal-gtx10)) is a separate project.
+The values below come
 from its own `Run-Pascal.cmd` and `ambient-live.txt`; they are not a claim that every
 variable exists in this project's LARP 1.2.3 layer.
 

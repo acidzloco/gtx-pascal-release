@@ -201,4 +201,10 @@ modifications to it and carry the same license.
 - The phone screen fix (program `909d7b7af414d9e0`): also cicicitroen's
   [pascal-gtx10](https://github.com/cicicitroen/pascal-gtx10) (GPL-3.0), copied as-is.
 - The sampler-in-view-heap guard: staticman256's ReVIctory commit c8e29fa, as carried by LARP 1.2.6rc1.
+- **PascalVODKA** by [CheatoOfficial](https://github.com/CheatoOfficial/pascalvodka) (GPL-3.0) —
+  the other GTX 10-series pack we tested against on the same 1080 Ti. Its Pascal base is
+  cicicitroen's [pascal-gtx10](https://github.com/cicicitroen/pascal-gtx10) on top of
+  skuza-oss/vodka. Its v0.8.2 preset and comparison numbers are recorded in
+  [`docs/VODKA-SETTINGS.md`](docs/VODKA-SETTINGS.md); our BC1/BC3 replacement shaders drop into
+  its `shader-replace\` folder unchanged. Go give it a star.
 - The GS, batching, root-signature work, ambient mode 4 and the measurements: this project
