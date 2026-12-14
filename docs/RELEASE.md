@@ -7,6 +7,7 @@
 | `Larp\bin\shader-replace\95988cc1e16f1d89.compute.dxil` | 90F0195B | BC3 mip-0 encoder replacement (`CS_CompressBC3Mip0_fe9b3daf`) |
 | `Larp\bin\shader-replace\heap-2097152\*.compute.dxil` | (wide variants) | same two encoders built for the 2048 MiB heap |
 | `Larp\bin\d3d12.dll` | 7BBB1941 | proxy, unchanged since v2 |
+| `Larp\bin\PLAY-GTX.cmd` + `PLAY-GTX.ps1` | new | double-click launcher: folder picker for the game dir (writes `game-dir.txt`), first-run shader-heap profile (UAC), then `run-gtx.ps1` |
 | `launcher/run-gtx.ps1` | see `SHA256SUMS.txt` | launcher: `-Level 8 -Global 6`, `-SkyMiss` on by default, `-Reflection 2` on by default, `-Dred`/`-Aftermath` after the env clear, ambient-live.txt pass-through |
 
 Preset changes from v4: `LARP_AMBIENT = 8`, `LARP_AMBIENT_GLOBAL = 6`, `LARP_SKY_MISS_SKIP = 1` (default),

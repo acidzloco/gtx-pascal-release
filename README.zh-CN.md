@@ -84,6 +84,10 @@ compute + vertex shader 工作，然后补上 Pascal 硬件缺少的那一步：
 powershell -NoProfile -ExecutionPolicy Bypass -File .\run-gtx.ps1
 ```
 
+**最简单（v4.1）：双击 `Larp\bin` 里的 `PLAY-GTX.cmd`。** 如果还没设置游戏目录，会弹出文件夹选择框——选包含
+`game_scarlett_master.exe` 的文件夹（例如 `...\Grand Theft Auto VI\game`）——它会写入 `Larp\game-dir.txt`，
+首次自动设置着色器堆（UAC），然后以 v4.1 默认值启动游戏。
+
 详细步骤见 [`docs/SOP-BM.md`](docs/SOP-BM.md)（马来语）与
 [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md)（英文）。
 

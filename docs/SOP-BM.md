@@ -64,6 +64,10 @@ Buka PowerShell biasa dalam `Larp\bin`, run:
 powershell -NoProfile -ExecutionPolicy Bypass -File .\run-gtx.ps1
 ```
 
+**Cara paling senang (v4.1): double-click `PLAY-GTX.cmd` dalam `Larp\bin`.** Kalau folder game belum diset, dia
+buka dialog pilih folder — pilih folder yang ada `game_scarlett_master.exe` (cth `...\Grand Theft Auto VI\game`) —
+dia tulis `Larp\game-dir.txt`, set profile shader heap sekali (UAC), lepas tu terus launch dengan default v4.1.
+
 **Launch pertama lambat: 15-30 minit CPU penuh** (~90 000 pipeline diterjemah + shader mesh
 ditukar). Jangan kill. Launch seterusnya jauh lebih cepat.
 

@@ -91,6 +91,10 @@ over your install, set the shader heap once as Administrator:
 
 then run `powershell -NoProfile -ExecutionPolicy Bypass -File .\run-gtx.ps1` from `Larp\bin`.
 
+**Easiest (v4.1): double-click `PLAY-GTX.cmd` in `Larp\bin`.** If the game folder is not set yet it opens a folder picker —
+choose the folder that holds `game_scarlett_master.exe` (e.g. `...\Grand Theft Auto VI\game`) — writes
+`Larp\game-dir.txt`, sets the shader-heap profile once (UAC), and starts the game with the v4.1 defaults.
+
 Full instructions (in Malay) are in [`docs/SOP-BM.md`](docs/SOP-BM.md); troubleshooting in
 [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md).
 
