@@ -30,14 +30,18 @@ with 0x8007000E, so runtime-compressed skin/tattoo/clothing textures read as gar
 
 - Launcher preset: see `VODKA-SETTINGS.md` (FSR 0.9, MVFG 4x, `LARP_SKIP_SHADOW_MESH=far`,
   `LARP_SKIP_PIPELINES=f22a76fcb967ee59,b58eb3ca6ee46427,f607780aa8e502d0`).
-- Ambient live (`ambient-live.txt`): `ambient=6 neutral=2 chroma=1 raymiss=1 specular=0.4
-  replaced=0 self=0.8 hue=1.6 calm=0.9 knee=0 evsoft=1 most=12 night=0.05`.
+- Ambient live (`ambient-live.txt`, hot-reloads while playing): `ambient=6 neutral=2 chroma=1
+  raymiss=1 specular=0.55,0.35 replaced=0 self=0.8 hue=1.6 calm=0.9 knee=0 evsoft=1 most=12
+  night=0.05` (shipped `specular=0.4`; the `,0.35` sky share lifts car paint reflections).
 
 ## 4. Known issues & workarounds
 
-- **Glowing eyes / glass:** `vodka.exe` has no `LARP_SKY_MISS_SKIP`; missed reflection rays
-  still take sky light on opaque surfaces. Code-level port needed from gtx-pascal-release
-  (`-SkyMiss` / `LARP_SKY_MISS_SKIP=1`), not a config file.
+- **Glowing eyes / glass:** with `raymiss=1` (shipped) the reflections' miss program runs
+  on opaque/transparent surfaces and missed rays still take sky light. `vodka.exe` does
+  carry a switch in `ambient-live.txt`: `raymiss=0` leaves that miss program out, and
+  `replaced=1` lets the ambient specular stand-in replace it (not A/B tested yet; hot-reloads).
+  No rebuild needed — `strings vodka.exe` states it: "reflections' miss program left out for
+  opaque and transparent surfaces (raymiss=1 in LARP_AMBIENT_LIVE runs it)".
 - **Save folder:** `%LOCALAPPDATA%\larp\data\7952987A\saves\0009000000000001\...`.
   Vodka saves use `Player~...\v6` + `SARC...\/v2` (with `blobs`); LARP 1.2.3 saves use
   `v153` / `v700`. Back up before copying saves between packs — they are not interchangeable.

@@ -52,7 +52,7 @@ ambient=6
 neutral=2
 chroma=1
 raymiss=1
-specular=0.4
+specular=0.55,0.35
 replaced=0
 self=0.8
 hue=1.6
@@ -62,6 +62,14 @@ evsoft=1
 most=12
 night=0.05
 ```
+
+Shipped values had `specular=0.4` (`share=0.4, sky=0.0`); `specular=<share>,<sky>`
+with `sky=0.35` raises the layered reflection estimate on paint/glass (GTX 1080 Ti,
+user reported cars flat/crushed before this). The file is **watched and hot-reloaded**
+(`updated live` in the log; no restart). `skip=<hashes>` is also accepted in this
+file. `raymiss=0` leaves the reflections' miss program out for opaque/transparent
+surfaces (the built-in equivalent of our `LARP_SKY_MISS_SKIP`; `raymiss=1` runs it),
+and `replaced=1` lets the stand-in replace that miss program — not A/B tested yet.
 
 This preset is why Vodka looks brighter and more saturated than our v4.1 preset
 (`ambient=4, neutral/chroma/raymiss/specular/replaced=0, self=0.7, hue=1.6, calm=0.05, knee=0, most=2.5, night=0.1`).
@@ -109,11 +117,14 @@ Back up the folder before experimenting.
 
 ## Visual verdict (user, 2026-12-14)
 
+User's final call: **PascalVODKA is the winner.** Each build has what the other lacks
+(Vodka: brighter vivid picture, interiors, fps; our v4.1: cleaner paths, BC fix default,
+no sky-miss leak) — user awards it to Vodka.
+
 Vodka 9/10: brighter, higher contrast, more saturated, interiors very readable — "cantik".
 Our v4.1: more natural/balanced (no clipped highlights, no glowing eyes, no mosaic), but dimmer.
 
-**Cars:** user preferred our pack's cars over Vodka's. In Vodka's car screenshots the paint
-(especially black) is crushed into a flat silhouette with almost no clearcoat/sky reflections,
-rims and bed textures are muddy, and the coupe's roof/windshield geometry looked off
-(`Screenshot 2026-12-14 212219.png`); the daytime 4x4 + trailer shot was similarly soft
-at 1728x976 upscaled. Environment brightness does not make up for weak vehicle materials.
+**Cars:** initially the weak spot — black paint crushed into a flat silhouette with almost no
+clearcoat/sky reflections (`Screenshot 2026-12-14 212219.png`). Partly addressed by the
+`specular=0.55,0.35` live tweak above; environment brightness alone does not make up for
+weak vehicle materials.
