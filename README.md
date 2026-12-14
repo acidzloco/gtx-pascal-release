@@ -97,6 +97,8 @@ choose the folder that holds `game_scarlett_master.exe` (e.g. `...\Grand Theft A
 
 Full instructions (in Malay) are in [`docs/SOP-BM.md`](docs/SOP-BM.md); troubleshooting in
 [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md).
+Preset settings from PascalVODKA v0.8.2 (the competing GTX 10-series pack, tested on the same
+GTX 1080 Ti) are recorded in [`docs/VODKA-SETTINGS.md`](docs/VODKA-SETTINGS.md) for reference.
 
 ## Measured performance (GTX 1080 Ti, i7-9700K, 32 GB)
 
